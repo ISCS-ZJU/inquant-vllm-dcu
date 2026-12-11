@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inquant-qwen"
+version = "0.1.0"
+description = "InQuant packed KV codecs and evaluation utilities for Hygon DCU"
+readme = {text = "InQuant_DCU provides K4/V2 packed KV cache codecs for Hygon DCU and the InQuant vLLM Model Runner V2 extension.", content-type = "text/plain"}
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4"]
+
+[project.optional-dependencies]
+hf = ["transformers==4.53.3", "accelerate>=1.0,<2", "datasets>=2.21,<4", "math-verify==0.8.0"]
+download = ["huggingface-hub", "requests"]
+press = ["kvpress==0.2.0", "transformers==4.53.3"]
+test = ["pytest>=8", "transformers==4.53.3", "safetensors>=0.4.3"]
+benchmarks = ["wonderwords==2.2.0", "tenacity==9.1.2", "html2text==2025.4.15", "nltk==3.10.3", "scipy==1.14.1", "beautifulsoup4==4.15.0", "PyYAML==6.0.2", "requests==2.32.3", "pyarrow==17.0.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

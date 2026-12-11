@@ -1,0 +1,21 @@
+{
+    "inquant_upstream":  "0ccbd9e151d17eb14c992b61363f38e73d944c3a",
+    "community_vllm":  "58ad1f3b8973b23943107b51230d594050b42ec3",
+    "hygon_plugin_branch":  "v0.28.1-dev",
+    "hygon_plugin":  "52c7bf49418ca59089aa7bcbd9ef9931ca626edb",
+    "opendas_vllm":  "462fdb097c66b487ef4826e8009431c10fe88fb8",
+    "hcu_live_tested":  {
+                            "architecture":  "gfx936",
+                            "gpu":  "BW",
+                            "gpu_memory_bytes":  68702699520,
+                            "driver":  "hycu 6.3.31-V1.5.0a",
+                            "os":  "Ubuntu 22.04.5 LTS",
+                            "python":  "3.12.12",
+                            "dtk":  "26.10",
+                            "hip":  "7.2.26365",
+                            "vllm":  "0.28.1+dtk2610.torch2110.2610191943.g29071f",
+                            "vllm_hcu":  "0.28.1rc1.dev491+dtk2610.torch2110.2611201702.g52c7bf",
+                            "torch":  "2.11.0+dtk2610.2611121723.gc86da8",
+                            "triton":  "3.6.0+dtk2610.torch2110.2611131915.g5b2482"
+                        }
+}

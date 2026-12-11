@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inquant-vllm-v2"
+version = "0.1.0"
+description = "InQuant packed KV attention for vLLM Model Runner V2"
+requires-python = ">=3.10"
+dependencies = ["inquant-qwen==0.1.0"]
+
+[project.entry-points."vllm.general_plugins"]
+inquant_v2 = "inquant_vllm_v2:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]

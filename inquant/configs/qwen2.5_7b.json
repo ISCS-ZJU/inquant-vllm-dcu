@@ -1,0 +1,13 @@
+{
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "revision": "main",
+  "dtype": "bfloat16",
+  "attention": "sdpa",
+  "compression_ratio": 0.5,
+  "max_new_tokens": 2048,
+  "warmup_runs": 2,
+  "repeats": 1,
+  "fixed_output_length": false,
+  "rope_scaling": null,
+  "seed": 42
+}

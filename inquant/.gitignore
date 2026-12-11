@@ -1,0 +1,16 @@
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.venv*/
+data/
+outputs/
+archive/
+/extensions/vllm_v2/DCU_SERVER_GUIDE.md
+*.pdf
+*.zip
+models/
+build/
+dist/
+.env
+.env.*
+!.env.example

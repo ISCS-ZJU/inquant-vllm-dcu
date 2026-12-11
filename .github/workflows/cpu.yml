@@ -1,0 +1,27 @@
+name: CPU validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install CPU PyTorch and test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+          python -m pip install -e 'inquant[test]' -e inquant/extensions/vllm_v2
+      - name: Run tests
+        run: python -m pytest inquant/tests inquant/extensions/vllm_v2/tests -q
+      - name: Recompute release metrics
+        run: python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py > "$RUNNER_TEMP/dcu-delivery.json"

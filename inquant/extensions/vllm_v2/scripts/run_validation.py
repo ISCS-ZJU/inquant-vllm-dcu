@@ -1,0 +1,461 @@
+"""Run one configuration per process and report actual pages and streamed timing."""
+import argparse
+import asyncio
+import hashlib
+import importlib.metadata
+import json
+import math
+import os
+from pathlib import Path
+import re
+from time import perf_counter
+
+
+UNIFORM_MODES = ("uniform", "uniform-fused")
+FUSED_MODES = ("fused", "uniform-fused")
+INQUANT_DCU = "InQuant_DCU"
+
+
+def method_label(mode):
+    return INQUANT_DCU if mode == "fused" else mode
+
+
+def add_mode_argument(parser, choices, **kwargs):
+    # Keep the serialized mode and existing experiment commands compatible.
+    visible = ",".join(map(method_label, choices))
+    parser.add_argument("--mode", choices=choices, metavar=f"{{{visible}}}",
+                        type=lambda value: "fused" if value == INQUANT_DCU else value, **kwargs)
+
+
+def parse_borrow_pairs(value):
+    return value if value == "adaptive" else int(value)
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--platform", choices=("dcu",), default="dcu")
+    add_mode_argument(parser, ("bf16", "uniform", "uniform-fused", "reference", "fused"), required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--prompt-lengths", nargs="+", type=int, default=[255, 4095, 32703])
+    parser.add_argument("--decode-tokens", type=int, default=32)
+    parser.add_argument("--max-model-len", type=int,
+                        help="Use a shared engine context limit across different fixed-output arms")
+    parser.add_argument("--repetitions", type=int, default=2)
+    parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    parser.add_argument("--warmups-per-length", type=int,
+                        help="Run and report this many full warmup requests at each measured length")
+    parser.add_argument("--profile-trace", type=Path,
+                        help="Capture one warmed request in the Worker to a .json.gz trace")
+    parser.add_argument("--measure-memory-peaks", action="store_true",
+                        help="Record Worker allocator peaks for each measured request")
+    parser.add_argument("--block-size", choices=[64, 128, 256], type=int, default=64)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.75)
+    parser.add_argument("--kv-cache-memory-bytes", type=int)
+    parser.add_argument("--native-backend", help="Override the platform's native BF16 backend")
+    parser.add_argument("--donor", choices=["torch", "triton"], default="torch")
+    parser.add_argument("--donor-policy", choices=["min_error", "neighbors"], default="min_error")
+    parser.add_argument("--borrow-pairs", choices=[8, 16, "adaptive"], type=parse_borrow_pairs, default=16)
+    parser.add_argument("--share-adaptive-k", action="store_true",
+                        help="Share K statistics and ordinary 4-bit codes between the adaptive candidates")
+    parser.add_argument("--check-k-by-layer", action="store_true",
+                        help="Validate the K for all pages to be sealed once per prefill layer")
+    parser.add_argument("--adaptive-k-writer", choices=("torch", "triton"), default="torch",
+                        help="Assemble the selected adaptive K fields into a staged page")
+    parser.add_argument("--value-backend", choices=["torch", "triton"], default="torch")
+    parser.add_argument("--value-group-size", type=int, choices=(32, 64), default=64)
+    parser.add_argument("--direct-write", action="store_true")
+    parser.add_argument("--seal-batch-pages", type=int, help="Override full-page batching during InQuant prefill")
+    parser.add_argument("--tile", choices=[16, 32, 64], type=int, default=32)
+    parser.add_argument("--keys", type=int, nargs="+", default=[87264, 31957, 64083])
+    args = parser.parse_args()
+    if not args.model.is_dir() or not (args.model / "config.json").is_file():
+        parser.error("Supply the local Qwen checkpoint directory")
+    if args.decode_tokens < 2 or args.repetitions < 1 or min(args.prompt_lengths) < 128:
+        parser.error("Use prompts >=128 tokens, >=2 output tokens and >=1 repetition")
+    if args.max_model_len is not None and args.max_model_len < max(args.prompt_lengths) + args.decode_tokens:
+        parser.error("The engine context limit must fit the longest prompt and its complete output")
+    if args.tensor_parallel_size < 1:
+        parser.error("Tensor parallel size must be positive")
+    if args.warmups_per_length is not None and args.warmups_per_length < 1:
+        parser.error("Use at least one warmup per length")
+    if args.profile_trace is not None and (not args.warmups_per_length
+                                          or len(args.prompt_lengths) != 1
+                                          or args.repetitions < 2
+                                          or not args.profile_trace.name.endswith(".json.gz")):
+        parser.error("Profiling needs one length, explicit warmups, two or more clean requests, "
+                     "and a .json.gz trace path")
+    if args.direct_write and (args.mode == "bf16" or args.mode in UNIFORM_MODES):
+        parser.error("Direct writes currently require mixed K4")
+    if args.borrow_pairs == "adaptive" and (args.mode not in ("reference", "fused")
+                                            or args.donor_policy != "min_error" or args.direct_write):
+        parser.error(f"Adaptive borrow pairs require reference/{INQUANT_DCU}, min_error and staged writes")
+    if args.value_backend == "triton" and not (args.direct_write or args.borrow_pairs == "adaptive"):
+        parser.error("Triton V2 packing requires --direct-write or --borrow-pairs adaptive")
+    if args.share_adaptive_k and args.borrow_pairs != "adaptive":
+        parser.error("--share-adaptive-k requires --borrow-pairs adaptive")
+    if args.check_k_by_layer and args.borrow_pairs != "adaptive":
+        parser.error("--check-k-by-layer requires --borrow-pairs adaptive")
+    if args.adaptive_k_writer != "torch" and args.borrow_pairs != "adaptive":
+        parser.error("--adaptive-k-writer triton requires --borrow-pairs adaptive")
+    if args.seal_batch_pages is not None and (args.seal_batch_pages < 1 or args.mode == "bf16"):
+        parser.error("A seal batch must be a positive page count on an InQuant path")
+    return args
+
+
+def make_prompt(tokenizer, length, key, *, non_thinking=False):
+    instruction = "Find the hidden passcode.\n"
+    question = "\nWhat is the hidden passcode? Answer with the number only."
+    if non_thinking:
+        # Qwen3 由权重自带的模板关闭思考，填充 token 仍放在用户消息内。
+        slot = "INQUANT_PASSKEY_SLOT"
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": instruction + slot + question}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False,
+        )
+        prefix, found, suffix = rendered.partition(slot)
+        if not found or slot in suffix:
+            raise ValueError("Expected exactly one passkey insertion point in the chat template")
+    else:
+        prefix = "<|im_start|>user\n" + instruction
+        suffix = question + "<|im_end|>\n<|im_start|>assistant\n"
+    start = tokenizer.encode(prefix, add_special_tokens=False)
+    marker = tokenizer.encode(f"\nThe hidden passcode is {key}.\n", add_special_tokens=False)
+    suffix = tokenizer.encode(suffix, add_special_tokens=False)
+    filler = tokenizer.encode(" The lantern is blue. A tree grows near the stream.\n", add_special_tokens=False)
+    remaining = length - len(start) - len(marker) - len(suffix)
+    padding = (filler * math.ceil(remaining / len(filler)))[:remaining]
+    offset = remaining // 3
+    return start + padding[:offset] + marker + padding[offset:] + suffix
+
+
+def effective_bytes(report, mode, tokens):
+    # 有效 KV 只计活动 token 的 payload、元数据和 BF16 数据。活动页容量与预留池独立记录。
+    payload = metadata = exact = active = 0
+    block = report["block_size"]
+    for row in report["layers"]:
+        active += math.ceil(tokens / block) * row["page_bytes"]
+        if mode == "bf16":
+            exact += tokens * row["page_bytes"] // block
+        else:
+            sealed, tail = divmod(tokens, block)
+            payload += sealed * row["page_payload_bytes"]
+            metadata += sealed * row["page_metadata_bytes"]
+            exact_tokens = tail + (min(tokens, 4) if sealed else 0)
+            exact += row["exact_bf16_reserved_bytes"] * exact_tokens // (block + 4)
+    return dict(compressed_payload_bytes=payload, compressed_metadata_bytes=metadata,
+                exact_bf16_live_bytes=exact, effective_kv_bytes=payload + metadata + exact,
+                active_page_capacity_bytes=active)
+
+
+def validate(report, args, *, check_execution=True, kv_heads=4):
+    if not report["model_runner_v2"] or not report["layers"]:
+        raise RuntimeError(f"Missing Model Runner V2 allocations: {report['runner']}")
+    if not report["worker"].startswith("vllm_hcu."):
+        raise RuntimeError(f"DCU validation must use the HCU Worker: {report['worker']}")
+    if check_execution and args.mode in FUSED_MODES and report["decode_workspace_bytes"] == 0:
+        raise RuntimeError("No fused decode workspace was used")
+    uniform = args.mode in UNIFORM_MODES
+    value_group_size = getattr(args, "value_group_size", 64)
+    if args.mode != "bf16":
+        from inquant.paged_kv.layout import PageLayout
+
+        page_bytes = PageLayout(args.block_size, kv_heads, value_group_size=value_group_size).page_bytes
+    for row in report["layers"]:
+        if args.mode == "bf16":
+            if row["dtype"] != "torch.bfloat16" or row["backend"] == "CUSTOM":
+                raise RuntimeError(f"Missing native BF16 allocation: {row}")
+        elif (row["dtype"] != "torch.uint8" or row["backend"] != "CUSTOM"
+              or row["shape"][1:] != [1, 1, row["page_bytes"]]
+              or row["page_bytes"] != page_bytes):
+            raise RuntimeError(f"Missing packed allocation: {row}")
+        elif check_execution and (row["prefill_calls"] == 0 or row["decode_calls"] == 0):
+            raise RuntimeError(f"Missing packed execution: {row}")
+        elif row.get("value_backend", "torch") != getattr(args, "value_backend", "torch"):
+            raise RuntimeError(f"Worker did not apply the requested V2 backend: {row}")
+        elif row.get("value_group_size", 64) != value_group_size:
+            raise RuntimeError(f"Worker did not apply the requested V2 group size: {row}")
+        elif (row["donor_policy"] != ("uniform" if uniform else getattr(args, "donor_policy", "min_error"))
+              or row["borrow_pairs"] != (0 if uniform else getattr(args, "borrow_pairs", 16))
+              or row.get("share_adaptive_k", False) != getattr(args, "share_adaptive_k", False)
+              or row.get("check_k_by_layer", False) != getattr(args, "check_k_by_layer", False)
+              or row.get("adaptive_k_writer", "torch") != getattr(args, "adaptive_k_writer", "torch")):
+            raise RuntimeError(f"Worker did not apply the requested K codec: {row}")
+        elif (getattr(args, "seal_batch_pages", None) is not None
+              and row.get("seal_batch_pages") != args.seal_batch_pages):
+            raise RuntimeError(f"Worker did not apply the requested prefill seal batch: {row}")
+        elif check_execution and row["borrow_pairs"] == "adaptive":
+            validate_adaptive_k(row, kv_heads)
+
+
+def validate_adaptive_k(row, kv_heads):
+    choice = row.get("adaptive_k")
+    if choice is None:
+        raise RuntimeError(f"No adaptive K decisions were recorded for {row['name']}")
+    histogram = choice["pages_by_eight_heads"]
+    page_heads = sum(histogram) * kv_heads
+    heads8 = sum(heads * count for heads, count in enumerate(histogram))
+    if (len(histogram) != kv_heads + 1 or min(histogram) < 0 or not page_heads
+            or choice["page_heads"] != page_heads
+            or choice["borrow_pair_counts"] != {"8": heads8, "16": page_heads - heads8}):
+        raise RuntimeError(f"Inconsistent adaptive K page/head counts: {row}")
+    mse = choice["mean_mse"]
+    if (any(not math.isfinite(value) or value < 0 for value in mse.values())
+            or any(mse["selected"] > mse[pairs] and not math.isclose(mse["selected"], mse[pairs], rel_tol=1e-5)
+                   for pairs in ("8", "16"))):
+        raise RuntimeError(f"Inconsistent adaptive K reconstruction errors: {row}")
+
+
+def tensor_parallel_shape(model, size):
+    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    query_heads, kv_heads = config["num_attention_heads"], config["num_key_value_heads"]
+    if query_heads % size or kv_heads % size:
+        raise ValueError(f"Expected heads ({query_heads}, {kv_heads}) divisible across {size} ranks")
+    head_dim = config.get("head_dim", config["hidden_size"] // query_heads)
+    return kv_heads // size, head_dim, config["num_hidden_layers"]
+
+
+def validate_rank_probes(probes, size):
+    expected = size * (size + 1) // 2
+    if (len(probes) != size or {row["rank"] for row in probes} != set(range(size))
+            or {row["device_index"] for row in probes} != set(range(size))
+            or any(row["world_size"] != size or row["reduced"] != expected for row in probes)):
+        raise RuntimeError(f"Unexpected device placement or collective result: {probes}")
+
+
+def validate_rank_caches(reports, args, shape, *, check_execution=True):
+    if len(reports) != args.tensor_parallel_size:
+        raise RuntimeError(f"Expected {args.tensor_parallel_size} worker cache reports")
+    kv_heads, head_dim, layers = shape
+    if args.mode == "bf16":
+        # 每 rank 的原生页包含本地 KV heads 的 K 和 V，每个 BF16 元素占 2 B。
+        page_bytes = kv_heads * head_dim * args.block_size * 4
+    else:
+        from inquant.paged_kv.layout import PageLayout
+
+        page_bytes = PageLayout(args.block_size, kv_heads, head_dim,
+                                value_group_size=getattr(args, "value_group_size", 64)).page_bytes
+    for report in reports:
+        validate(report, args, check_execution=check_execution, kv_heads=kv_heads)
+        if (len(report["layers"]) != layers
+                or any(row["page_bytes"] != page_bytes for row in report["layers"])):
+            raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
+
+
+def create_engine(args, max_len, *, tensor_parallel_size=1, worker_extension=None):
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    atn = {"backend": "CUSTOM"} if args.mode != "bf16" else {}
+    if args.mode == "bf16" and args.native_backend:
+        atn["backend"] = args.native_backend
+    profile_trace = getattr(args, "profile_trace", None)
+    if worker_extension is None:
+        worker_extension = ("dcu_profile_worker.ProfileReporter" if profile_trace is not None
+                            else "inquant_vllm_v2.report.MemoryReporter")
+    engine_args = AsyncEngineArgs(
+        model=str(args.model), dtype="bfloat16", tensor_parallel_size=tensor_parallel_size,
+        enforce_eager=True, max_num_seqs=1, max_model_len=max_len,
+        max_num_batched_tokens=max_len, block_size=args.block_size,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        kv_cache_memory_bytes=args.kv_cache_memory_bytes,
+        enable_prefix_caching=False, enable_chunked_prefill=False, async_scheduling=False,
+        worker_extension_cls=worker_extension,
+        attention_config=atn, disable_log_stats=True,
+    )
+    return AsyncLLM.from_engine_args(engine_args)
+
+
+def runtime_versions():
+    versions = {}
+    for name in ("vllm", "vllm_hcu", "torch", "triton"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return versions
+
+
+def allocator_peak(before, after):
+    return {
+        "before": before, "after": after,
+        "peak_extra_allocated_bytes": after["peak_allocated_bytes"] - before["allocated_bytes"],
+        "peak_extra_reserved_bytes": after["peak_reserved_bytes"] - before["reserved_bytes"],
+    }
+
+
+async def benchmark(args):
+    from transformers import AutoTokenizer
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    model_config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
+    non_thinking = model_config.get("model_type") == "qwen3"
+    max_len = getattr(args, "max_model_len", None) or max(args.prompt_lengths) + args.decode_tokens
+    tp = getattr(args, "tensor_parallel_size", 1)
+    shape = tensor_parallel_shape(args.model, tp)
+    profile_trace = getattr(args, "profile_trace", None)
+    extension = "check_tensor_parallel.TensorParallelReporter" if tp > 1 and profile_trace is None else None
+    engine = create_engine(args, max_len, tensor_parallel_size=tp, worker_extension=extension)
+    results = []
+    warmups = []
+    profile_request = None
+    profile_traces = None
+    record_stream = args.warmups_per_length is not None
+
+    async def request(length, key, trial, *, measure_memory=False):
+        ids = make_prompt(tokenizer, length, key, non_thinking=non_thinking)
+        if len(ids) != length:
+            raise RuntimeError("Could not build the requested prompt length")
+        params = SamplingParams(
+            temperature=0, max_tokens=args.decode_tokens, ignore_eos=True,
+            output_kind=RequestOutputKind.DELTA,
+        )
+        generated, first, last = [], None, None
+        finish_reason = None
+        updates = []
+        before = None
+        if measure_memory:
+            before = await engine.collective_rpc("inquant_v2_memory_snapshot", args=(True,))
+        if record_stream:
+            print(f"REQUEST_BEGIN {trial}", flush=True)
+        start = perf_counter()
+        async for update in engine.generate({"prompt_token_ids": ids}, params, trial):
+            output = update.outputs[0]
+            token_ids = output.token_ids
+            if output.finish_reason is not None:
+                finish_reason = output.finish_reason
+            if token_ids:
+                last = perf_counter()
+                if first is None:
+                    first = last
+                if record_stream:
+                    # 记录每次实际交付的时间和 token 数，避免把合并交付当成逐 token 计时。
+                    updates.append(dict(elapsed_s=last - start, token_count=len(token_ids)))
+                generated.extend(token_ids)
+        if record_stream:
+            print(f"REQUEST_END {trial}", flush=True)
+        if len(generated) != args.decode_tokens or first is None:
+            raise RuntimeError(f"Unexpected output length for {trial}")
+        text = tokenizer.decode(generated, skip_special_tokens=True)
+        answer = re.search(r"\d+", text)
+        count = len(generated)
+        elapsed = last - start
+        result = {
+            "trial": trial, "prompt_tokens": length,
+            "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
+            "output_tokens": count, "output_token_ids": generated, "text": text,
+            "passkey": key, "correct": bool(answer and answer.group() == str(key)),
+            "ttft_s": first - start, "mean_decode_s": (last - first) / (count - 1),
+            "e2e_s": elapsed, "finish_reason": finish_reason, "output_tokens_per_s": count / elapsed,
+        }
+        if record_stream:
+            result["stream_updates"] = updates
+        if before is not None:
+            after = await engine.collective_rpc("inquant_v2_memory_snapshot")
+            if len(before) != tp or len(after) != tp:
+                raise RuntimeError(f"Expected {tp} worker allocator snapshots")
+            peaks = [allocator_peak(start, end) for start, end in zip(before, after)]
+            if tp > 1:
+                result["allocator_memory_by_rank"] = peaks
+            else:
+                result["allocator_memory"] = peaks[0]
+        return result
+
+    try:
+        # Validate the live Worker and check the layer views before measuring requests.
+        if tp > 1:
+            ranks = await engine.collective_rpc("inquant_tp_rank_probe")
+            validate_rank_probes(ranks, tp)
+        reports = await engine.collective_rpc("inquant_v2_report")
+        # 单卡也按模型的真实 KV head 数和层数检查分配。
+        validate_rank_caches(reports, args, shape, check_execution=False)
+        if not record_stream:
+            await request(min(args.prompt_lengths), args.keys[0], "warmup")
+        for length in args.prompt_lengths:
+            if record_stream:
+                # 同长度的完整请求覆盖实际解码形状，预热数据另存以便区分首轮与稳态。
+                for index in range(args.warmups_per_length):
+                    warmups.append(await request(length, args.keys[index % len(args.keys)],
+                                                 f"warmup-{length}-{index}"))
+            for index in range(args.repetitions):
+                if profile_trace is not None and index == args.repetitions // 2:
+                    # 在实际执行模型的 Worker 开关采样。采样请求独立保存，前后保留干净对照。
+                    await engine.collective_rpc("inquant_profile_start", args=(args.mode,))
+                    try:
+                        profile_request = await request(length, args.keys[0], f"profile-{length}")
+                    finally:
+                        profile_traces = await engine.collective_rpc("inquant_profile_stop",
+                                                                     args=(str(profile_trace.resolve()),))
+                results.append(await request(length, args.keys[index % len(args.keys)], f"{length}-{index}",
+                                             measure_memory=getattr(args, "measure_memory_peaks", False)))
+        reports = await engine.collective_rpc("inquant_v2_report")
+        validate_rank_caches(reports, args, shape)
+        if tp == 1:
+            report, = reports
+        for row in results:
+            tokens = row["prompt_tokens"] + row["output_tokens"] - 1
+            if tp > 1:
+                # 各 rank 的页与工作区独立。总量来自各卡快照之和，同时保留逐卡数字供审计。
+                by_rank = [effective_bytes(cache, args.mode, tokens) for cache in reports]
+                row["memory_by_rank"] = by_rank
+                row["memory"] = {key: sum(values[key] for values in by_rank) for key in by_rank[0]}
+            else:
+                row["memory"] = effective_bytes(report, args.mode, tokens)
+    finally:
+        engine.shutdown()
+    result = dict(config=vars(args), versions=runtime_versions(), requests=results, max_model_len=max_len,
+                  fixed_output_length=True, ignore_eos=True,
+                  timing_scope={"start": "submit_to_engine", "end": "last_delivered_token",
+                                "includes": ["scheduler", "prefill", "decode"],
+                                "excludes": ["tokenization", "engine_initialization", "warmup", "profile_request",
+                                             "allocator_snapshot_rpc"], "max_active_requests": 1})
+    if tp > 1:
+        result.update(ranks=ranks, kv_heads_per_rank=shape[0], cache_by_rank=reports)
+    else:
+        result["cache"] = report
+    if record_stream:
+        result["warmup_requests"] = warmups
+    if profile_request is not None:
+        result["profile_request"] = profile_request
+        if tp > 1:
+            if len(profile_traces) != tp or {row["rank"] for row in profile_traces} != set(range(tp)):
+                raise RuntimeError(f"Expected {tp} distinct rank traces")
+            result["profile_traces"] = profile_traces
+    return result
+
+
+def configure_runtime(selection):
+    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ["INQUANT_VLLM"] = "0"
+    # 性能对照可令均匀 K4/V2 和借槽路径都直接读取相同格式的压缩页。
+    os.environ["INQUANT_V2_MODE"] = "fused" if selection.mode in FUSED_MODES else "reference"
+    os.environ["INQUANT_V2_UNIFORM"] = "1" if selection.mode in UNIFORM_MODES else "0"
+    os.environ["INQUANT_V2_DONOR"] = selection.donor
+    os.environ["INQUANT_V2_DONOR_POLICY"] = getattr(selection, "donor_policy", "min_error")
+    os.environ["INQUANT_V2_BORROW_PAIRS"] = str(getattr(selection, "borrow_pairs", 16))
+    os.environ["INQUANT_V2_SHARE_ADAPTIVE_K"] = "1" if getattr(selection, "share_adaptive_k", False) else "0"
+    os.environ["INQUANT_V2_CHECK_K_BY_LAYER"] = "1" if getattr(selection, "check_k_by_layer", False) else "0"
+    os.environ["INQUANT_V2_ADAPTIVE_K_WRITER"] = getattr(selection, "adaptive_k_writer", "torch")
+    os.environ["INQUANT_V2_VALUE_BACKEND"] = getattr(selection, "value_backend", "torch")
+    os.environ["INQUANT_V2_VALUE_GROUP_SIZE"] = str(getattr(selection, "value_group_size", 64))
+    os.environ["INQUANT_V2_DIRECT_WRITE"] = "1" if selection.direct_write else "0"
+    if selection.seal_batch_pages is not None:
+        os.environ["INQUANT_V2_SEAL_BATCH_PAGES"] = str(selection.seal_batch_pages)
+    os.environ["INQUANT_V2_TILE"] = str(selection.tile)
+
+
+def write_result(output, result):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temp = output.with_suffix(".partial")
+    temp.write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+    temp.replace(output)
+
+
+if __name__ == "__main__":
+    selection = arguments()
+    configure_runtime(selection)
+    write_result(selection.output, asyncio.run(benchmark(selection)))
