@@ -50,24 +50,32 @@ python "$checks/compare_validation.py" outputs/dcu/bf16.json outputs/dcu/InQuant
 
 多卡运行用 `--tensor-parallel-size` 指定并行度，KV 池预算按卡设置。复现 Qwen3-14B 时用 `--value-group-size 32`。需要下载权重时，先安装 `inquant[download]`，再用下载脚本的 `--repo`、`--revision`、`--destination` 和 `--manifest` 选定检查点并记录文件指纹。[模型下载脚本](inquant/scripts/download_model.py)
 
+同一环境下可运行 32K TurboQuant 端到端对照。脚本按模型设置张量并行度、每卡 KV 池和各方法的参数，依次运行四轮。每次复测使用新的输出目录。[运行参数与逐轮顺序](inquant/extensions/vllm_v2/turboquant/README.md)
+
+```bash
+python inquant/extensions/vllm_v2/turboquant/run_32k.py \
+  --model Qwen2.5-7B-Instruct --weights "$model" --output outputs/dcu/turboquant-7b
+```
+
 ## 实验结果
 
 精度按 **BF16／InQuant_DCU** 展示。GSM8K 和 MATH-500 每格第一行是答对数，第二行是正确率。精度和 KV 空间采用 InQuant_DCU 交付配置。
 
-| 模型 | GSM8K | MATH-500 | 32K RULER | KV 节省（对 SnapKV） | 端到端耗时变化（对 BF16） |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen2.5-7B | 1,212／1,205<br>91.89%／91.36% | 383／384<br>76.60%／76.80% | 96.60%／94.92% | 54.15% | −0.68% |
-| Qwen2.5-32B | 1,264／1,254<br>95.83%／95.07% | 409／406<br>81.80%／81.20% | 99.58%／99.56% | 54.15% | +1.33% |
-| Qwen2.5-72B | 1,258／1,254<br>95.38%／95.07% | 423／419<br>84.60%／83.80% | 100.00%／100.00% | 54.15% | −0.13% |
-| Qwen3-8B | 1,213／1,190<br>91.96%／90.22% | 406／404<br>81.20%／80.80% | 99.58%／99.34% | 54.15% | +6.48% |
-| Qwen3-14B | 1,237／1,232<br>93.78%／93.40% | 423／414<br>84.60%／82.80% | 100.00%／100.00% | 51.05% | +1.18% |
-| Qwen3-32B | 1,232／1,238<br>93.40%／93.86% | 426／424<br>85.20%／84.80% | 99.96%／99.96% | 54.15% | −0.69% |
+| 模型 | GSM8K | MATH-500 | 32K RULER | KV 节省（对 SnapKV） | 端到端耗时变化（对 BF16） | 端到端耗时变化（对 TurboQuant 4-bit NC） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-7B | 1,212／1,205<br>91.89%／91.36% | 383／384<br>76.60%／76.80% | 96.60%／94.92% | 54.15% | −0.68% | −24.64% |
+| Qwen2.5-32B | 1,264／1,254<br>95.83%／95.07% | 409／406<br>81.80%／81.20% | 99.58%／99.56% | 54.15% | +1.33% | −18.74% |
+| Qwen2.5-72B | 1,258／1,254<br>95.38%／95.07% | 423／419<br>84.60%／83.80% | 100.00%／100.00% | 54.15% | −0.13% | −18.99% |
+| Qwen3-8B | 1,213／1,190<br>91.96%／90.22% | 406／404<br>81.20%／80.80% | 99.58%／99.34% | 54.15% | +6.48% | −29.12% |
+| Qwen3-14B | 1,237／1,232<br>93.78%／93.40% | 423／414<br>84.60%／82.80% | 100.00%／100.00% | 51.05% | +1.18% | −19.40% |
+| Qwen3-32B | 1,232／1,238<br>93.40%／93.86% | 426／424<br>85.20%／84.80% | 99.96%／99.96% | 54.15% | −0.69% | −27.72% |
 
 六款模型在 BF16 对照组和 InQuant_DCU 交付配置下均通过 32K 固定输入测试，读入 32,640 个 token、生成 128 个 token 并命中检索答案。
 
 - **精度**。GSM8K 测 1,319 题，MATH-500 测 500 题。32K RULER 测多键检索和变量追踪，各 500 题，按参考答案的命中比例计分，两项等权。
 - **SnapKV 空间对照**。SnapKV 根据 prompt 尾部观察窗口的注意力筛选要保留的 token。实验在同一海光环境分别运行 Transformers 4.53.3 上的 KVPress 0.2.0 SnapKV 和 vLLM 上的 InQuant_DCU。SnapKV 保留 50% 的 prefill token，两路使用相同的 32K 请求和输出长度。生成结束时，SnapKV 按实际保留的 K/V 张量计字节，InQuant_DCU 按压缩 K/V、页元数据和 BF16 保留部分计字节。多卡汇总各卡的有效 KV 字节。[SnapKV 论文](https://arxiv.org/abs/2404.14469) · [实测脚本](inquant/scripts/run_eval.py)
-- **端到端计时**。从请求提交给 vLLM 到收到最后一个生成 token，包含调度、prefill 和 decode。最后一列报告各模型的最佳诊断配置相对同批 BF16 的中位耗时变化，负值表示更快。固定交付配置的两轮耗时也保留在证据中。[各列详细口径](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md) · [两轮正式计时与候选补测](inquant/extensions/vllm_v2/evidence/EVIDENCE.md)
+- **端到端计时**。从请求提交给 vLLM 到收到最后一个生成 token，包含调度、prefill 和 decode。BF16 对照列报告各模型的最佳诊断配置相对同批 BF16 的中位耗时变化，负值表示更快。固定交付配置的两轮耗时也保留在证据中。[各列详细口径](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md) · [两轮正式计时与候选补测](inquant/extensions/vllm_v2/evidence/EVIDENCE.md)
+- **TurboQuant 端到端对照**。同一模型使用相同的 BF16 权重、卡组、32K 输入输出负载和每卡 KV 池预算。vLLM TurboQuant 开启范数校正，首尾各两层保留 BF16。各方法分别选参后固定配置，按两组输入各跑正反两轮。每轮每路预热两次、计时五次，取中位耗时。表中列出 InQuant_DCU 相对 TurboQuant 4-bit NC 的四轮平均耗时变化，负值表示更快。六款模型等权平均，端到端耗时降低 **23.10%**。[逐轮耗时与 3-bit NC 补充对照](inquant/extensions/vllm_v2/turboquant/evidence/README.md)
 
 ## 复现评测与复算数据
 
@@ -79,6 +87,7 @@ python "$checks/compare_validation.py" outputs/dcu/bf16.json outputs/dcu/InQuant
 
 ```bash
 python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
+python -B inquant/extensions/vllm_v2/turboquant/evidence/verify.py
 ```
 
 项目使用 [MIT 许可证](LICENSE)。数据集及外部依赖的来源见[第三方声明](THIRD_PARTY_NOTICES.md)。

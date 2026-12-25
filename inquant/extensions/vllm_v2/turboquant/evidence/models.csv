@@ -1,0 +1,7 @@
+model,tp,kv_pool_gib_per_rank,v_group_size,tile,batch_pages,tq4_splits,tq3_splits
+Qwen2.5-7B-Instruct,1,3,64,32,512,128,128
+Qwen3-8B,1,5,64,64,512,128,128
+Qwen2.5-32B-Instruct,2,5,64,32,256,128,64
+Qwen3-32B,2,5,64,32,256,128,128
+Qwen3-14B,2,3,32,16,512,128,128
+Qwen2.5-72B-Instruct,4,5,64,32,256,128,128
