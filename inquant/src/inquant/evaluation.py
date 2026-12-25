@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
 EXPECTED_SIZES = {"gsm8k": 1319, "math500": 500}
@@ -23,30 +23,59 @@ def last_boxed(text: str) -> str | None:
     return None
 
 
-def gsm_number(text: str, *, gold: bool = False) -> Decimal | None:
-    answer = text.rsplit("####", 1)[-1] if "####" in text else last_boxed(text)
-    if answer is None:
-        # Explicit final-answer anchor only; do not reward an intermediate number.
-        matches = re.findall(r"(?:final answer|answer)\s*(?:is|:|=)\s*([^\n]+)", text, re.I)
-        answer = matches[-1] if matches else (text if gold else "")
-    answer = re.sub(r"\\(?:text|mathrm)\{[^{}]*\}\s*$", "", answer.strip())
-    answer = answer.replace(r"\,", "").replace(r"\$", "").replace(r"\%", "")
-    answer = answer.strip().replace(",", "").replace("$", "").rstrip(".%").strip()
+GSM8K_GRADER = "gsm8k-boxed-v2"
+
+
+def _gsm_scalar(answer: str) -> Decimal | None:
+    """Accept exactly one number, optionally with a currency, percent or LaTeX unit."""
+    answer = re.sub(r"\\(?:text|mathrm)\{[^{}\d]*\}\s*\.?\s*$", "", answer.strip())
+    answer = answer.replace(r"\,", "").replace(r"\$", "$").replace(r"\%", "%").strip()
+    answer = answer.removesuffix(".").strip()
+    if answer.startswith("$") and answer.endswith("$"):
+        answer = answer[1:-1].strip()
+    answer = re.sub(r"^([+-])\$(?=\d)", r"\1", answer)
+    answer = answer.removeprefix("$").removesuffix("%").strip()
     fraction = re.fullmatch(r"\\(?:d?frac)\{([+-]?\d+)\}\{([+-]?\d+)\}", answer)
     if fraction:
         numerator, denominator = map(Decimal, fraction.groups())
         return numerator / denominator if denominator else None
-    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", answer):
+    if not re.fullmatch(r"[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)", answer):
         return None
-    try:
-        return Decimal(answer)
-    except InvalidOperation:
-        return None
+    return Decimal(answer.replace(",", ""))
 
 
-def grade(dataset: str, prediction: str, answer: str) -> bool:
+def gsm_number(text: str, *, gold: bool = False, finish_reason: str | None = None) -> Decimal | None:
+    """Parse the official target separately from the model's requested final answer."""
+    if gold:
+        # prepare_quality may already have stripped the official separator.
+        return _gsm_scalar(text.rsplit("####", 1)[-1])
+    if finish_reason not in (None, "stop", "eos"):
+        return None
+
+    # The prompt asks for a final box. A malformed last box cannot promote
+    # an earlier calculation. Markdown headings never override a box.
+    start = text.rfind(r"\boxed")
+    if start >= 0:
+        suffix = text[start + len(r"\boxed"):].lstrip()
+        if not suffix.startswith("{"):
+            return None
+        answer = last_boxed(r"\boxed" + suffix)
+        return _gsm_scalar(answer) if answer is not None else None
+
+    # Without a box, accept a bare response or an explicit terminal answer.
+    # Do not search the reasoning for an arbitrary standalone number.
+    text = text.strip()
+    marker = re.search(r"(?:^|\n)[ \t]*####[ \t]*([^\n]+)\Z", text)
+    if marker:
+        return _gsm_scalar(marker.group(1))
+    anchors = list(re.finditer(r"\b(?:final\s+)?answer\s*(?:is\b|:|=)\s*", text, re.I))
+    return _gsm_scalar(text[anchors[-1].end():] if anchors else text)
+
+
+def grade(dataset: str, prediction: str, answer: str, *, finish_reason: str | None = None) -> bool:
     if dataset == "gsm8k":
-        target, actual = gsm_number(answer, gold=True), gsm_number(prediction)
+        target = gsm_number(answer, gold=True)
+        actual = gsm_number(prediction, finish_reason=finish_reason)
         return target is not None and actual is not None and target == actual
     if dataset in ("math500", "math_train"):
         from math_verify import LatexExtractionConfig, parse, verify

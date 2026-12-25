@@ -77,6 +77,7 @@ def test_operator_hashes_cover_the_installed_sources(tmp_path, monkeypatch):
 
 def test_method_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("INQUANT_V2_TILE", "16")
+    monkeypatch.setenv("INQUANT_V2_AUDIT_PAGES", "1")
     monkeypatch.setenv("TQ_OVERLAY", "stale")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2")
     for method in run_32k.METHODS:

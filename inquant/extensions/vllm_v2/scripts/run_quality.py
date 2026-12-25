@@ -5,11 +5,16 @@ import json
 from pathlib import Path
 import sqlite3
 from time import perf_counter
+from uuid import uuid4
 
 from prepare_quality import digest, model_input_hashes, validate_prepared
 from run_validation import (add_mode_argument, configure_runtime, create_engine, method_label,
-                            runtime_versions, tensor_parallel_shape, validate_rank_caches, validate_rank_probes,
-                            write_result)
+                            runtime_versions, tensor_parallel_shape, validate_adaptive_k,
+                            validate_rank_caches, validate_rank_probes, write_result)
+
+
+# A checkpoint is usable only after all its requests pass the Worker checks.
+BATCH_SIZE = 64
 
 
 def open_shard(path, header):
@@ -32,10 +37,13 @@ def open_shard(path, header):
 
 def record_matches(record, case, slot):
     output = record["output_token_ids"]
-    return (record["slot"] == slot and record["id"] == case["id"] and record["prompt_sha256"] == case["prompt_sha256"]
+    return (isinstance(output, list) and type(record["slot"]) is int and record["slot"] == slot
+            and record["id"] == case["id"] and record["prompt_sha256"] == case["prompt_sha256"]
             and record["input_tokens"] == len(case["input_ids"]) and record["max_new_tokens"] == case["max_new_tokens"]
-            and record["output_tokens"] == len(output) and 0 < len(output) <= case["max_new_tokens"]
-            and bool(record["finish_reason"]))
+            and type(record["output_tokens"]) is int and record["output_tokens"] == len(output) and 0 < len(output) <= case["max_new_tokens"]
+            and all(type(token) is int and token >= 0 for token in output)
+            and (record["finish_reason"] == "stop"
+                 or record["finish_reason"] == "length" and len(output) == case["max_new_tokens"]))
 
 
 def committed_slots(db, samples, start, stop):
@@ -57,6 +65,10 @@ def checked_usage(before, after, prompt, output, block):
                    or now["decode_calls"] - previous["decode_calls"] != output - 1
                    for previous, now in zip(before, after, strict=True))):
         raise RuntimeError("Worker counters disagree with the completed quality request")
+    return read_steps(prompt, output, block)
+
+
+def read_steps(prompt, output, block):
     # 先读后封页。跨过第一完整页的那个 decode 仍读取 BF16 尾部。
     return max(0, output - 1 - max(0, block - prompt))
 
@@ -90,9 +102,130 @@ async def generate(engine, args, case, slot, previous):
     return row, previous
 
 
+def quality_settings(args):
+    args.platform, args.block_size, args.tile = "dcu", 64, 32
+    args.gpu_memory_utilization, args.native_backend, args.direct_write = 0.75, None, False
+    args.donor_policy = "min_error"
+    args.borrow_pairs = "adaptive" if args.mode == "fused" else 16
+    args.value_backend = args.adaptive_k_writer = args.donor = "triton" if args.mode == "fused" else "torch"
+    args.seal_batch_pages = None if args.mode == "bf16" else 128
+
+
+def placement(reports):
+    return [(row["device"], row["worker"], row["pool_pages"], row["pool_reserved_bytes"]) for row in reports]
+
+
+def start_counters(reports, mode):
+    if mode == "bf16":
+        return []
+    return [{layer["name"]: [layer["prefill_calls"], layer["decode_calls"],
+                             (layer.get("adaptive_k") or {}).get("page_heads", 0)]
+             for layer in report["layers"]} for report in reports]
+
+
+def batch_digest(header, batch, records):
+    # Bind the exact rows and runtime to the report. The hash detects changes,
+    # but does not authenticate the producer of a shard.
+    evidence = {k: v for k, v in batch.items() if k != "sha256"}
+    return digest(json.dumps([header, evidence, records], sort_keys=True, allow_nan=False).encode())
+
+
+def validate_batch(args, shape, batch, rows):
+    tp, block = args.tensor_parallel_size, args.block_size
+    ranks, reports = batch["ranks"], batch["cache_by_rank"]
+    if len(reports) != tp:
+        raise ValueError("Missing Worker cache report")
+    if tp > 1:
+        validate_rank_probes(ranks, tp)
+        if any(probe["rank"] != i or not probe["backend"] or probe["device"] != reports[i]["device"]
+               for i, probe in enumerate(ranks)):
+            raise ValueError("Worker and tensor parallel rank do not match")
+    elif ranks:
+        raise ValueError("Unexpected rank probes for a single Worker")
+
+    # A short request may complete with no history reads, or even no decode.
+    # Still check allocations, layer counts and every request that did execute.
+    packed = args.mode != "bf16"
+    decodes = sum(row["output_tokens"] - 1 for row in rows)
+    sealed = 0
+    for row in rows:
+        prompt, output = row["input_tokens"], row["output_tokens"]
+        pages = (prompt + output - 1) // block
+        steps = read_steps(prompt, output, block) if packed else 0
+        if (not isinstance(row["prediction"], str) or type(row["compressed_read_steps"]) is not int
+                or row["compressed_read_steps"] != steps
+                or packed and row["sealed_pages_by_rank"] != [pages] * tp):
+            raise ValueError(f"Invalid prediction or cache usage at slot {row['slot']}")
+        sealed += pages
+    validate_rank_caches(reports, args, shape, check_execution=bool(decodes and sealed))
+    starts = batch["start_counters"]
+    if len(starts) != (tp if packed else 0):
+        raise ValueError("Missing initial layer counters")
+    for i, report in enumerate(reports):
+        names = {layer["name"] for layer in report["layers"]}
+        if (not report["device"] or report["block_size"] != block or len(names) != shape[2]
+                or any(not layer["backend"] for layer in report["layers"])
+                or report["pool_pages"] <= 0 or report["pool_reserved_bytes"] <= 0
+                or packed and set(starts[i]) != names):
+            raise ValueError("Inconsistent Worker placement or layer inventory")
+        if not packed:
+            continue
+        if args.mode == "fused" and decodes and report["decode_workspace_bytes"] <= 0:
+            raise ValueError("Missing fused decode workspace")
+        for layer in report["layers"]:
+            prefill, decode, page_heads = starts[i][layer["name"]]
+            if (min(prefill, decode, page_heads) < 0
+                    or layer["prefill_calls"] - prefill != len(rows)
+                    or layer["decode_calls"] - decode != decodes):
+                raise ValueError("Layer counter deltas do not match the verified batch")
+            if args.borrow_pairs == "adaptive":
+                if sealed and not decodes:
+                    validate_adaptive_k(layer, shape[0])
+                total = (layer.get("adaptive_k") or {}).get("page_heads", 0)
+                if total - page_heads != sealed * shape[0]:
+                    raise ValueError("Adaptive K decisions do not match sealed pages")
+
+
+def verified_prefix(args, header, shape, batches, records):
+    """Return the first slot not covered by contiguous, checked receipts."""
+    slot = args.start
+    seen = set()
+    for batch in batches:
+        start, stop = batch["slice"]
+        if (start != slot or not start < stop <= args.stop or batch["rank_shape"] != list(shape)
+                or not batch["id"] or batch["id"] in seen or batch["ranks"] != batches[0]["ranks"]
+                or placement(batch["cache_by_rank"]) != placement(batches[0]["cache_by_rank"])):
+            raise ValueError("Unexpected execution batch, rank or slot range")
+        seen.add(batch["id"])
+        if any(i not in records for i in range(start, stop)):
+            raise ValueError("Execution receipt covers missing records")
+        rows = [records[i] for i in range(start, stop)]
+        if batch["sha256"] != batch_digest(header, batch, rows):
+            raise ValueError("Execution receipt does not match this shard")
+        validate_batch(args, shape, batch, rows)
+        slot = stop
+    return slot
+
+
 async def run(args, data, db, existing, receipt_key):
     tp = args.tensor_parallel_size
     shape = tensor_parallel_shape(args.model, tp)
+    header = json.loads(db.execute("SELECT value FROM metadata WHERE key = 'header'").fetchone()[0])
+    lookup = "SELECT value FROM metadata WHERE key = ?"
+    saved = db.execute(lookup, (receipt_key,)).fetchone()
+    # Old shard-level receipts have no verifiable slot coverage.
+    batches = json.loads(saved[0]).get("execution_batches", []) if saved else []
+    first = verified_prefix(args, header, shape, batches, existing)
+    if first == args.stop:
+        print(f"V2_QUALITY_RESUME {method_label(args.mode)} {first - args.start} already verified examples", flush=True)
+    else:
+        await run_pending(args, data, db, header, shape, batches, first, receipt_key, saved)
+    last = batches[-1]
+    return {"execution_batches": batches, "ranks": last["ranks"], "cache_by_rank": last["cache_by_rank"]}
+
+
+async def run_pending(args, data, db, header, shape, batches, first, receipt_key, saved):
+    tp = args.tensor_parallel_size
     extension = "check_tensor_parallel.TensorParallelReporter" if tp > 1 else None
     engine = create_engine(args, data["max_model_len"], tensor_parallel_size=tp, worker_extension=extension)
     try:
@@ -101,34 +234,38 @@ async def run(args, data, db, existing, receipt_key):
             validate_rank_probes(ranks, tp)
         before = await engine.collective_rpc("inquant_v2_report")
         validate_rank_caches(before, args, shape, check_execution=False)
-        placement = json.dumps([{"device": row["device"], "worker": row["worker"], "pool_pages": row["pool_pages"],
-                                 "pool_reserved_bytes": row["pool_reserved_bytes"]} for row in before], sort_keys=True)
-        with db:
-            db.execute("INSERT OR IGNORE INTO metadata VALUES ('workers', ?)", (placement,))
-            if db.execute("SELECT value FROM metadata WHERE key = 'workers'").fetchone()[0] != placement:
-                raise ValueError("Worker and cache allocation changed on resume")
+        if batches and (ranks != batches[0]["ranks"] or placement(before) != placement(batches[0]["cache_by_rank"])):
+            raise ValueError("Worker or cache allocation changed on resume")
         previous = await engine.collective_rpc("inquant_v2_request_stats") if args.mode != "bf16" else None
-        observed = False
-        for slot in range(args.start, args.stop):
-            if slot in existing:
-                continue
-            case = data["samples"][slot]
+        for start in range(first, args.stop, BATCH_SIZE):
+            stop = min(start + BATCH_SIZE, args.stop)
+            counters = start_counters(before, args.mode)
+            rows = []
             with db:
-                # SQLite commits each complete response. An interrupted write leaves the earlier cases resumable.
+                # Keep responses and their own Worker verification in the same
+                # transaction. A crash can lose at most the unfinished batch.
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("SELECT 1 FROM records WHERE slot = ?", (slot,)).fetchone():
+                if db.execute("SELECT value FROM metadata WHERE key = ?", (receipt_key,)).fetchone() != saved:
                     raise RuntimeError("Another process is using the same shard")
-                row, previous = await generate(engine, args, case, slot, previous)
-                db.execute("INSERT INTO records VALUES (?, ?, ?)", (slot, row["id"], json.dumps(row, ensure_ascii=False)))
-            observed |= row["compressed_read_steps"] > 0
-            print("V2_QUALITY_END", method_label(args.mode), data["dataset"], slot, row["id"],
-                  row["output_tokens"], flush=True)
-        reports = await engine.collective_rpc("inquant_v2_report")
-        validate_rank_caches(reports, args, shape, check_execution=observed)
-        receipt = {"ranks": ranks, "cache_by_rank": reports}
-        with db:
-            db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (receipt_key, json.dumps(receipt)))
-        return receipt
+                for slot in range(start, stop):
+                    row, previous = await generate(engine, args, data["samples"][slot], slot, previous)
+                    rows.append(row)
+                    db.execute("INSERT INTO records VALUES (?, ?, ?) "
+                               "ON CONFLICT(slot) DO UPDATE SET id=excluded.id, row=excluded.row",
+                               (slot, row["id"], json.dumps(row, ensure_ascii=False)))
+                    print("V2_QUALITY_END", method_label(args.mode), data["dataset"], slot, row["id"],
+                          row["output_tokens"], flush=True)
+                reports = await engine.collective_rpc("inquant_v2_report")
+                batch = {"id": uuid4().hex, "slice": [start, stop], "rank_shape": list(shape), "ranks": ranks,
+                         "start_counters": counters, "cache_by_rank": reports}
+                validate_batch(args, shape, batch, rows)
+                if placement(reports) != placement(before):
+                    raise RuntimeError("Worker placement changed during execution")
+                batch["sha256"] = batch_digest(header, batch, rows)
+                batches.append(batch)
+                saved = (json.dumps({"execution_batches": batches}),)
+                db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (receipt_key, saved[0]))
+                before = reports
     finally:
         engine.shutdown()
 
@@ -161,12 +298,7 @@ def main():
         cli.error("Use a valid shard range, source digest, tensor parallel size and per-rank budget")
     if model_input_hashes(args.model) != data["model_input_sha256"]:
         cli.error("The model's tokenization files or config changed")
-    args.platform, args.block_size, args.tile = "dcu", 64, 32
-    args.gpu_memory_utilization, args.native_backend, args.direct_write = 0.75, None, False
-    args.donor_policy = "min_error"
-    args.borrow_pairs = "adaptive" if args.mode == "fused" else 16
-    args.value_backend = args.adaptive_k_writer = args.donor = "triton" if args.mode == "fused" else "torch"
-    args.seal_batch_pages = None if args.mode == "bf16" else 128
+    quality_settings(args)
     weights = args.weights_manifest.read_bytes()
     if not weights.strip():
         cli.error("Supply the verified weight inventory")
@@ -179,14 +311,8 @@ def main():
     db = open_shard(args.shard, header)
     try:
         existing = committed_slots(db, samples, args.start, args.stop)
-        receipt_key = "verified_receipt"
-        receipt = db.execute("SELECT value FROM metadata WHERE key = ?", (receipt_key,)).fetchone()
-        if len(existing) < args.stop - args.start or receipt is None:
-            configure_runtime(args)
-            receipt = asyncio.run(run(args, data, db, existing, receipt_key))
-        else:
-            receipt = json.loads(receipt[0])
-            print(f"V2_QUALITY_RESUME {method_label(args.mode)} {len(existing)} already verified examples", flush=True)
+        configure_runtime(args)
+        receipt = asyncio.run(run(args, data, db, existing, "verified_receipt"))
         records = committed_slots(db, samples, args.start, args.stop)
         if len(records) != args.stop - args.start:
             raise RuntimeError("Shard is incomplete")

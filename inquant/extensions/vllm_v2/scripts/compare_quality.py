@@ -8,38 +8,66 @@ import random
 from statistics import mean
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from inquant.benchmarks import ruler_score
-from inquant.evaluation import gsm_number, last_boxed
+from inquant.evaluation import GSM8K_GRADER, gsm_number, last_boxed
 
 from prepare_quality import digest, validate_prepared
-from run_quality import record_matches
+from run_quality import placement, quality_settings, record_matches, verified_prefix
 from run_validation import write_result
+
+
+def checked_shard(shard, prepared_sha, cases, modes):
+    cfg = shard["header"].copy()
+    start, stop = cfg.pop("slice")
+    batches = shard.get("execution_batches")
+    if not batches:
+        raise ValueError("Missing verified execution batches")
+    last = batches[-1]
+    cfg["rank_shape"] = last["rank_shape"]
+    cfg["rank_probes"] = last["ranks"]
+    if (cfg["mode"] not in modes or cfg["prepared_sha256"] != prepared_sha
+            or not 0 <= start < stop <= len(cases) or cfg["tensor_parallel_size"] < 1
+            or cfg["platform"] != "dcu" or cfg["block_size"] != 64 or cfg["value_group_size"] not in (32, 64)
+            or cfg["kv_cache_memory_bytes"] <= 0 or not cfg["placement"] or not cfg["versions"]
+            or any(len(cfg[k]) != 64 or set(cfg[k]) - set("0123456789abcdef")
+                   for k in ("source_sha256", "weights_manifest_sha256"))
+            or len(cfg["rank_shape"]) != 3 or any(type(n) is not int or n < 1 for n in cfg["rank_shape"])
+            or shard["cache_by_rank"] != last["cache_by_rank"] or shard["ranks"] != last["ranks"]):
+        raise ValueError("Unexpected configuration or Worker report")
+    selected = shard["records"]
+    if [row["slot"] for row in selected] != list(range(start, stop)):
+        raise ValueError("Incomplete shard")
+    for row in selected:
+        slot = row["slot"]
+        if not record_matches(row, cases[slot], slot):
+            raise ValueError(f"Unmatched or incomplete case at slot {slot}")
+    records = {row["slot"]: row for row in selected}
+    args = SimpleNamespace(**cfg, start=start, stop=stop)
+    quality_settings(args)
+    end = verified_prefix(args, shard["header"], cfg["rank_shape"], batches, records)
+    if end != stop:
+        raise ValueError("Unverified records in shard")
+    return cfg, placement(shard["cache_by_rank"]), records
 
 
 def load_arm(paths, prepared_sha, cases, modes):
     header = workers = None
     records = {}
     for path in paths:
-        shard = json.loads(path.read_bytes())
-        cfg = shard["header"].copy()
-        start, stop = cfg.pop("slice")
-        placement = [(row["device"], row["worker"], row["pool_pages"], row["pool_reserved_bytes"])
-                     for row in shard["cache_by_rank"]]
-        if (cfg["mode"] not in modes or cfg["prepared_sha256"] != prepared_sha
-                or not 0 <= start < stop <= len(cases) or len(placement) != cfg["tensor_parallel_size"]
-                or not all(row[0] and row[1].startswith("vllm_hcu.") for row in placement)
-                or (header is not None and (cfg != header or placement != workers))):
-            raise ValueError(f"Unexpected or incompatible shard: {path}")
-        selected = shard["records"]
-        if [row["slot"] for row in selected] != list(range(start, stop)):
-            raise ValueError(f"Incomplete shard: {path}")
-        for record in selected:
-            index = record["slot"]
-            if index in records or not record_matches(record, cases[index], index):
-                raise ValueError(f"Unmatched or duplicate case at slot {index}")
-            records[index] = record
-        header, workers = cfg, placement
+        try:
+            cfg, layout, rows = checked_shard(json.loads(path.read_bytes()), prepared_sha, cases, modes)
+        except (KeyError, IndexError, RuntimeError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid quality shard {path}: {error}") from error
+        if header is not None and (cfg != header or layout != workers):
+            raise ValueError(f"Incompatible shard: {path}")
+        if records.keys() & rows.keys():
+            raise ValueError(f"Overlapping shard: {path}")
+        records.update(rows)
+        header, workers = cfg, layout
+    if not records:
+        raise ValueError("At least one verified shard is required")
     return header, workers, records
 
 
@@ -86,7 +114,8 @@ def score_records(dataset, cases, records):
                 for case, row in zip(cases, records, strict=True)]
     grades = []
     for case, row in zip(cases, records, strict=True):
-        gold, guess = gsm_number(case["answer"], gold=True), gsm_number(row["prediction"])
+        gold = gsm_number(case["answer"], gold=True)
+        guess = gsm_number(row["prediction"], finish_reason=row.get("finish_reason"))
         if gold is None:
             raise ValueError(f"Unparseable official GSM8K reference: {case['id']}")
         grades.append({"score": float(guess is not None and guess == gold), "parse_failure": guess is None})
@@ -127,7 +156,8 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats):
     if ({key: value for key, value in a.items() if key not in ("mode", "value_group_size")}
             != {key: value for key, value in b.items() if key not in ("mode", "value_group_size")}
             or [row[:2] for row in a_workers] != [row[:2] for row in b_workers]
-            or a["dataset"] != data["dataset"] or a["model"] != data["model"]):
+            or a["dataset"] != data["dataset"] or a["model"] != data["model"]
+            or a["max_model_len"] != data["max_model_len"]):
         raise ValueError("The BF16 and compressed arms have different comparison protocols")
     if not native or native.keys() != candidate.keys() or (not allow_partial and len(native) != len(cases)):
         raise ValueError("Require matching complete cases or explicitly enable diagnostic partial coverage")
@@ -153,9 +183,12 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats):
                                             "candidate_score": mean(s["candidate_score"] for s in tasks),
                                             "loss_pp": mean(s["loss_pp"] for s in tasks)}
     timeouts = sum(g.get("grader_timeout", False) for g in a_grades + b_grades)
-    return {"dataset": dataset, "grading": "ruler_v1" if dataset == "ruler_v1" else "gsm_exact" if dataset == "gsm8k" else "math_verify==0.8.0",
+    grading = {"ruler_v1": "ruler_v1", "gsm8k": GSM8K_GRADER, "math500": "math_verify==0.8.0"}
+    return {"dataset": dataset, "grading": grading[dataset],
             "model": data["model"], "candidate_mode": b["mode"], "prepared_sha256": signature,
             "complete_prepared_coverage": len(native) == len(cases), "paired_examples": len(native),
+            "execution_verified": True, "diagnostic_partial": len(native) != len(cases),
+            "cases_without_history_reads": sum(row["compressed_read_steps"] == 0 for row in candidate.values()),
             "whole_math_test_split": data["full_math_test_split"] and len(native) == len(cases),
             "grade_timeouts": timeouts, "bootstrap_repeats": repeats, "groups": scores,
             "native_protocol": a, "candidate_protocol": b, "paired_results": comparisons}
@@ -172,7 +205,8 @@ def main():
     parser.add_argument("--native", required=True, nargs="+", type=Path)
     parser.add_argument("--candidate", required=True, nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--allow-partial", action="store_true")
+    parser.add_argument("--allow-partial", action="store_true",
+                        help="Compare a diagnostic subset. Every supplied shard still requires verified batches.")
     parser.add_argument("--bootstrap-repeats", type=int, default=10000, help="Use 0 for fixed-set scores")
     args = parser.parse_args()
     if args.bootstrap_repeats < 0:

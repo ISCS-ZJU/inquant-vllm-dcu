@@ -162,6 +162,16 @@ def _reuse_map(saliency: torch.Tensor, count: int, donor_error: torch.Tensor | N
     return sources, donors
 
 
+def check_channel_range(x: torch.Tensor, tokens_per_block: int) -> None:
+    """Reject data that may overflow FP32 channel statistics before choosing donors."""
+    # If |x| <= M, the sum of squared deviations is bounded by 4 * tokens * M**2.
+    # Leave headroom for rounding. Infinite donor errors would tie the +inf mask
+    # of selected channels, allowing a source to be selected as its own donor.
+    limit = math.sqrt(torch.finfo(torch.float32).max / (8 * tokens_per_block))
+    if not bool(x.abs().amax() <= limit):
+        raise ValueError("Keys must contain finite values in range for float32 channel statistics")
+
+
 def _checked_float32(x: torch.Tensor, *, finite_checked: bool = False) -> torch.Tensor:
     if x.ndim != 4 or any(size < 1 for size in x.shape):
         raise ValueError("x must have nonempty [batch, heads, tokens, channels] dimensions")
@@ -170,8 +180,8 @@ def _checked_float32(x: torch.Tensor, *, finite_checked: bool = False) -> torch.
     if x.shape[-1] % 2:
         raise ValueError("head dimension must be even for two nibbles per byte")
     x32 = x.to(torch.float32)
-    if not finite_checked and not bool(torch.isfinite(x32).all()):
-        raise ValueError("x must contain finite values representable in float32")
+    if not finite_checked:
+        check_channel_range(x32, x32.shape[-2])
     return x32
 
 
@@ -240,8 +250,8 @@ def quantize(x: torch.Tensor, config: CodecConfig = CodecConfig(),
 
     ``floor(head_dim * salient_fraction)`` channels receive 8-bit precision;
     the same number of low-saliency channels are replaced by sampled means.
-    Keys and values must be passed independently. Empty or nonfinite inputs
-    and odd channel dimensions are rejected explicitly.
+    Keys and values must be passed independently. Empty inputs, odd channel
+    dimensions and values outside the safe FP32 statistics range are rejected.
     """
     x32 = _checked_float32(x, finite_checked=_finite_checked)
     return _pack_from_statistics(x32, x.dtype, config, _channel_statistics(x32, config))

@@ -1,10 +1,13 @@
 """Single-request paged K4/V2 attention shared by the V2 backend and CPU tests."""
 from dataclasses import dataclass
+from functools import cached_property
+import os
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
+from inquant.codec import check_channel_range
 from inquant.paged_kv.layout import pack_adaptive_pages, pack_pages, pack_pages_into, unpack_pages_reference
 
 
@@ -21,6 +24,12 @@ class PageStep:
     context: int
     first_page: int
     block_table: torch.Tensor
+
+    @cached_property
+    def audit_table(self):
+        # Only the optional audit reads the whole table. Layers sharing this
+        # scheduler step reuse the same host snapshot, even for device tables.
+        return tuple(self.block_table.tolist())
 
     @classmethod
     def from_metadata(cls, metadata, block_size, common_prefix_len):
@@ -169,6 +178,22 @@ class PagedAttention:
         self.prefill_chunked_calls = 0
         self.decode_calls = 0
         self._adaptive_k_totals = None
+        self._audit_pages = os.getenv("INQUANT_V2_AUDIT_PAGES") == "1"
+        self._sealed_ids = ()
+
+    def _check_page_mapping(self, step, pool_size):
+        block = self.layout.block_size
+        pages = (step.context + step.tokens + block - 1) // block
+        active = step.audit_table[:pages]
+        if len(active) != pages or not active or active[0] != step.first_page:
+            raise RuntimeError("InQuant block table does not cover the request")
+        if min(active) <= 0 or max(active) >= pool_size:
+            raise RuntimeError("InQuant active page is outside the usable cache pool")
+        if len(set(active)) != pages:
+            raise RuntimeError("InQuant block table reuses an active physical page")
+        # The single-request backend has no page migration protocol.
+        if step.context and active[:self.sealed_pages] != self._sealed_ids:
+            raise RuntimeError("InQuant block table changed a sealed page mapping")
 
     def allocate_aux(self, query):
         if self.dense is None:
@@ -266,13 +291,15 @@ class PagedAttention:
         if pool.dtype != torch.uint8 or pool.ndim != 2 or pool.shape[1] != layout.page_bytes:
             raise RuntimeError("The InQuant backend requires allocated uint8 K4/V2 pages")
         n, b = step.tokens, layout.block_size
+        if self._audit_pages:
+            self._check_page_mapping(step, pool.shape[0])
         query, key, value = query[:n], key[:n], value[:n]
         if step.context == 0:
             full_pages, tail = divmod(n, b)
             finite_keys_checked = self.check_k_by_layer and full_pages > 0
-            # 扫描本层全部待封页的 BF16 K 后再写第一批。BF16 的有限值转 FP32 仍有限。
-            if finite_keys_checked and not bool(torch.isfinite(key[:full_pages * b]).all()):
-                raise ValueError("Keys to be sealed must contain finite values representable in float32")
+            # Check all pages in the layer once, before writing the first batch.
+            if finite_keys_checked:
+                check_channel_range(key[:full_pages * b], b)
             chunked = prefill_attention(query, key, value, self.scale, output[:n])
             sink = min(SINK_TOKENS, n)
             self.dense[0, :, :sink].copy_(key[:sink].transpose(0, 1))
@@ -311,5 +338,7 @@ class PagedAttention:
                 self.sealed_pages += 1
             self.decode_calls += 1
         self.tokens = step.context + n
+        if self._audit_pages:
+            self._sealed_ids = step.audit_table[:self.sealed_pages]
         self.peak_tokens = max(self.peak_tokens, self.tokens)
         return output

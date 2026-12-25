@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import math
 import os
@@ -73,6 +74,8 @@ def arguments():
         parser.error("Supply the local Qwen checkpoint directory")
     if args.decode_tokens < 2 or args.repetitions < 1 or min(args.prompt_lengths) < 128:
         parser.error("Use prompts >=128 tokens, >=2 output tokens and >=1 repetition")
+    if len(set(args.prompt_lengths)) != len(args.prompt_lengths):
+        parser.error("Prompt lengths must be distinct to identify trials")
     if args.max_model_len is not None and args.max_model_len < max(args.prompt_lengths) + args.decode_tokens:
         parser.error("The engine context limit must fit the longest prompt and its complete output")
     if args.tensor_parallel_size < 1:
@@ -276,6 +279,23 @@ def runtime_versions():
     return versions
 
 
+def benchmark_identity(model):
+    """Identify actual installed code when distinct builds share a version."""
+    paths = {"run_validation.py": Path(__file__), "config.json": model / "config.json"}
+    manifest = model / "inquant_download_manifest.json"
+    if manifest.is_file():
+        paths[manifest.name] = manifest
+    for package in ("inquant", "inquant_vllm_v2"):
+        spec = importlib.util.find_spec(package)
+        if not spec or not spec.origin:
+            raise ImportError(f"Cannot identify installed {package}")
+        root = Path(spec.origin).parent
+        for source in root.rglob("*.py"):
+            paths[f"{package}/{source.relative_to(root).as_posix()}"] = source
+    digests = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in paths.items()}
+    return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+
+
 def allocator_peak(before, after):
     return {
         "before": before, "after": after,
@@ -289,6 +309,8 @@ async def benchmark(args):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
+    build_sha256 = benchmark_identity(args.model)
+    audit_pages = os.getenv("INQUANT_V2_AUDIT_PAGES") == "1"
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     model_config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
     non_thinking = model_config.get("model_type") == "qwen3"
@@ -372,7 +394,7 @@ async def benchmark(args):
         # 单卡也按模型的真实 KV head 数和层数检查分配。
         validate_rank_caches(reports, args, shape, check_execution=False)
         if not record_stream:
-            await request(min(args.prompt_lengths), args.keys[0], "warmup")
+            warmups.append(await request(min(args.prompt_lengths), args.keys[0], "warmup"))
         for length in args.prompt_lengths:
             if record_stream:
                 # 同长度的完整请求覆盖实际解码形状，预热数据另存以便区分首轮与稳态。
@@ -405,7 +427,9 @@ async def benchmark(args):
                 row["memory"] = effective_bytes(report, args.mode, tokens)
     finally:
         engine.shutdown()
-    result = dict(config=vars(args), versions=runtime_versions(), requests=results, max_model_len=max_len,
+    result = dict(config={**vars(args), "audit_pages": audit_pages}, versions=runtime_versions(),
+                  requests=results, max_model_len=max_len,
+                  build_sha256=build_sha256, warmup_requests=warmups,
                   fixed_output_length=True, ignore_eos=True,
                   timing_scope={"start": "submit_to_engine", "end": "last_delivered_token",
                                 "includes": ["scheduler", "prefill", "decode"],
@@ -415,8 +439,6 @@ async def benchmark(args):
         result.update(ranks=ranks, kv_heads_per_rank=shape[0], cache_by_rank=reports)
     else:
         result["cache"] = report
-    if record_stream:
-        result["warmup_requests"] = warmups
     if profile_request is not None:
         result["profile_request"] = profile_request
         if tp > 1:

@@ -8,6 +8,8 @@ from statistics import median
 
 from run_validation import method_label
 
+REFERENCES = {"fused": "reference", "uniform-fused": "uniform"}
+
 
 def worker_caches(result):
     return result["cache_by_rank"] if "cache_by_rank" in result else [result["cache"]]
@@ -21,16 +23,78 @@ def request_e2e_s(row):
     return elapsed
 
 
+def request_identity(row):
+    return tuple(row.get(k) for k in ("trial", "prompt_sha256", "prompt_tokens", "output_tokens", "passkey"))
+
+
+def check_protocol(result):
+    config = result["config"]
+    if config.get("audit_pages", False) not in (False, "0"):
+        raise ValueError("Page audit adds synchronization and cannot be used for timing comparisons")
+    rows, warmups = result["requests"], result.get("warmup_requests", [])
+    per_length = config.get("warmups_per_length")
+    if bool(config.get("profile_trace")) != ("profile_request" in result):
+        raise ValueError("Missing or unexpected profile request")
+    if "prompt_lengths" in config:
+        lengths = config["prompt_lengths"]
+        expected = [(f"{length}-{i}", length) for length in lengths for i in range(config["repetitions"])]
+        if [(r["trial"], r["prompt_tokens"]) for r in rows] != expected:
+            raise ValueError("Wrong trial count or order")
+        if per_length is not None:
+            expected = [(f"warmup-{length}-{i}", length) for length in lengths for i in range(per_length)]
+        else:
+            # Early reports did not store the single shortest-prompt warmup.
+            expected = [("warmup", min(lengths))] if "build_sha256" in result or warmups else []
+        if [(r["trial"], r["prompt_tokens"]) for r in warmups] != expected:
+            raise ValueError("Wrong warmup coverage")
+    if per_length is not None and (per_length < 1 or not warmups):
+        raise ValueError("Missing warmup requests")
+    if "build_sha256" in result:
+        digest = result["build_sha256"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("Invalid benchmark build identity")
+    for r in rows:
+        monitored = "allocator_memory" in r or "allocator_memory_by_rank" in r
+        if monitored != bool(config.get("measure_memory_peaks")):
+            raise ValueError("Inconsistent allocator measurement")
+        if ("mode" in config or "correct" in r) and r.get("correct") is not True:
+            raise ValueError(f"Failed passkey retrieval: {r['trial']}")
+    for r in rows + warmups + ([result["profile_request"]] if "profile_request" in result else []):
+        if r["output_tokens"] != config.get("decode_tokens", r["output_tokens"]):
+            raise ValueError(f"Wrong output length: {r['trial']}")
+        if "output_token_ids" in r and len(r["output_token_ids"]) != r["output_tokens"]:
+            raise ValueError(f"Incomplete output: {r['trial']}")
+        if (per_length is not None) != ("stream_updates" in r):
+            raise ValueError("Inconsistent stream capture")
+        if "stream_updates" in r:
+            updates = r["stream_updates"]
+            times = [u["elapsed_s"] for u in updates]
+            if (not times or any(u["token_count"] < 1 for u in updates)
+                    or sum(u["token_count"] for u in updates) != r["output_tokens"]
+                    or any(not math.isfinite(t) or t <= 0 for t in times)
+                    or any(a >= b for a, b in zip(times, times[1:]))
+                    or times[0] != r["ttft_s"] or not math.isclose(times[-1], request_e2e_s(r))):
+                raise ValueError(f"Incomplete stream or inconsistent timing: {r['trial']}")
+
+
 def paired_requests(baseline, candidate):
-    keys = ("model", "platform", "block_size", "decode_tokens", "gpu_memory_utilization", "kv_cache_memory_bytes")
+    keys = ("model", "platform", "block_size", "decode_tokens", "gpu_memory_utilization",
+            "kv_cache_memory_bytes", "prompt_lengths", "repetitions", "warmups_per_length",
+            "measure_memory_peaks", "keys")
     a, b = baseline["config"], candidate["config"]
+    if REFERENCES.get(b.get("mode")) == a.get("mode") and "mode" in a:
+        keys += ("value_group_size",)
+        if a["mode"] == "reference":
+            keys += ("donor_policy", "borrow_pairs")
     for name in keys:
         if a.get(name) != b.get(name):
             raise ValueError(f"Different comparison setting: {name}")
+    if bool(a.get("profile_trace")) != bool(b.get("profile_trace")):
+        raise ValueError("Different profile settings")
     if a.get("tensor_parallel_size", 1) != b.get("tensor_parallel_size", 1):
         raise ValueError("Different tensor parallel sizes")
-    for name in ("max_model_len", "timing_scope", "ignore_eos", "fixed_output_length"):
-        if name in baseline and name in candidate and baseline[name] != candidate[name]:
+    for name in ("max_model_len", "timing_scope", "ignore_eos", "fixed_output_length", "build_sha256"):
+        if baseline.get(name) != candidate.get(name):
             raise ValueError(f"Different measured protocol: {name}")
     devices = lambda run: [cache["device"] for cache in worker_caches(run)]
     if baseline["versions"] != candidate["versions"] or devices(baseline) != devices(candidate):
@@ -38,12 +102,19 @@ def paired_requests(baseline, candidate):
     rows = baseline["requests"]
     by_trial = {row["trial"]: row for row in rows}
     trials = [row["trial"] for row in candidate["requests"]]
-    if not by_trial or len(by_trial) != len(rows) or len(set(trials)) != len(trials) or set(trials) != by_trial.keys():
+    if not by_trial or len(by_trial) != len(rows) or trials != list(by_trial):
         raise ValueError("Different or duplicate trials")
+    check_protocol(baseline)
+    check_protocol(candidate)
+    warmups = [list(map(request_identity, run.get("warmup_requests", []))) for run in (baseline, candidate)]
+    if warmups[0] != warmups[1]:
+        raise ValueError("Different warmup requests")
+    if "profile_request" in baseline:
+        if request_identity(baseline["profile_request"]) != request_identity(candidate["profile_request"]):
+            raise ValueError("Different profile requests")
     for row in candidate["requests"]:
         control = by_trial[row["trial"]]
-        fields = ("prompt_sha256", "prompt_tokens", "output_tokens")
-        if any(row[k] != control[k] for k in fields):
+        if not row["prompt_sha256"] or request_identity(row) != request_identity(control):
             raise ValueError(f"Different request identity or length: {row['trial']}")
         yield control, row
 
@@ -76,20 +147,27 @@ def main():
         if mode in configs:
             parser.error(f"Duplicate mode {mode}")
         configs[mode] = result
-    if "bf16" not in configs:
-        parser.error("Include the native BF16 result for this platform")
-    baseline = configs["bf16"]
-    reference = configs.get("reference")
-    reference_rows = {} if reference is None else {row["trial"]: row for row in reference["requests"]}
+    baseline = configs.get("bf16")
+    if baseline is None:
+        for mode, reference in REFERENCES.items():
+            if configs.keys() == {reference, mode}:
+                baseline = configs[reference]
+                break
+        else:
+            parser.error("Include BF16 or a reference/fused or uniform/uniform-fused pair")
     decode_rows = []
     print("| mode | input | TTFT ms | decode ms/token | E2E ms | output tok/s | effective KV MiB | active pages MiB | pool MiB | passkey | exact output vs reference |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for mode, result in configs.items():
         label = method_label(mode)
         by_length = collections.defaultdict(list)
+        reference = configs.get(REFERENCES.get(mode))
+        reference_rows = {}
         try:
             for _, row in paired_requests(baseline, result):
                 by_length[row["prompt_tokens"]].append(row)
+            if reference is not None:
+                reference_rows = {r["trial"]: r for r, _ in paired_requests(reference, result)}
         except ValueError as error:
             parser.error(f"{label}: {error}")
         for length, rows in sorted(by_length.items()):
@@ -101,9 +179,9 @@ def main():
             effective = median(row["memory"]["effective_kv_bytes"] for row in rows) / mib
             active_pages = median(row["memory"]["active_page_capacity_bytes"] for row in rows) / mib
             agree = "-"
-            if mode == "fused" and reference_rows:
+            if reference_rows:
                 matches = sum(row["output_token_ids"] == reference_rows[row["trial"]]["output_token_ids"] for row in rows)
-                agree = f"{matches}/{len(rows)}"
+                agree = f"{matches}/{len(rows)} vs {REFERENCES[mode]}"
             pool = sum(cache["pool_reserved_bytes"] for cache in worker_caches(result)) / mib
             correct = sum(row["correct"] for row in rows)
             e2e = median(request_e2e_s(row) for row in rows)

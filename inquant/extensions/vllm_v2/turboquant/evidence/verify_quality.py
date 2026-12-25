@@ -9,7 +9,8 @@ from verify import MODELS, T3, T4, require
 
 
 HERE = Path(__file__).resolve().parent
-QUALITY_SHA256 = "c8163485347f46bc42e137be7501ccd200c010183a65a7f5a72a44e2204374b3"
+QUALITY_SHA256 = "61808f93381ba40b9328faf045b10cdda49fa7e51a9e8be9dfbccaaa5889ce42"
+BASE_SHA256 = "8a3b54fb8e86db303ccab7d28274f9342edb5d7642211854fd77276b31fb0c83"
 # Item count, valid digits and denominator for one item.
 SCORING = {
     "gsm8k": (1319, "01", 1),
@@ -50,7 +51,9 @@ def compute():
     data = (HERE / "quality.json").read_bytes().replace(b"\r\n", b"\n")
     require(sha256(data).hexdigest() == QUALITY_SHA256, "quality.json: unexpected SHA-256")
     tq = json.loads(data)
-    base = json.loads((HERE.parents[1] / "evidence/measurements.json").read_bytes())
+    baseline_data = (HERE.parents[1] / "evidence/measurements.json").read_bytes().replace(b"\r\n", b"\n")
+    require(sha256(baseline_data).hexdigest() == BASE_SHA256, "measurements.json: unexpected SHA-256")
+    base = json.loads(baseline_data)
     for group in (base, tq):
         require(group["schema"] == 1 and set(group["models"]) == set(MODELS), "Expected six models")
     results = {}
@@ -84,12 +87,18 @@ def table(path, prefix, key_size):
 
 
 def check_tables(results):
+    models = json.loads((HERE.parents[1] / "evidence/measurements.json").read_bytes())["models"]
     header = ["模型", "方法", "GSM8K", "MATH-500", "32K NIAH", "32K VT", "32K RULER"]
     detail = table(HERE / "README.md", header, 2)
     overview = table(HERE.parents[4] / "README.md", ["模型", "GSM8K", "MATH-500", "32K RULER"], 1)
-    require(len(detail) == 24 and len(overview) == 6, "Unexpected quality table size")
+    paired = table(HERE.parents[1] / "DCU_DELIVERY_SUMMARY.md", ["模型", "GSM8K 答对题数", "MATH-500 答对题数"], 1)
+    require(len(detail) == 24 and len(overview) == len(paired) == 6, "Unexpected quality table size")
     for model, methods in results.items():
         short = model.removesuffix("-Instruct")
+        for index, task in enumerate(("gsm8k", "math500")):
+            counts = [int(part.replace(",", "")) for part in paired[(short,)][index].split("/")]
+            expected_counts = [models[model]["math"][task][arm].count("1") for arm in ("bf16", "fused")]
+            require(counts == expected_counts, f"Correct count mismatch: {short}, {task}")
         for method, expected in methods.items():
             require(detail.get((short, method)) == expected, f"Detail mismatch: {short}, {method}")
         for col, metric in enumerate((0, 1, 4)):
@@ -100,7 +109,7 @@ def check_tables(results):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--check-tables", action="store_true", help="Also check both published accuracy tables")
+    cli.add_argument("--check-tables", action="store_true", help="Also check published accuracy tables and correct counts")
     args = cli.parse_args()
     results = compute()
     if args.check_tables:
@@ -111,7 +120,7 @@ def main():
             print(model, method, *values, sep=",")
     print("OK: 6 models, 4 methods, 2,819 scores per model and method.")
     if args.check_tables:
-        print("Both accuracy tables match.")
+        print("Accuracy tables and paired correct counts match.")
 
 
 if __name__ == "__main__":

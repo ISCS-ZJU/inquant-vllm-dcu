@@ -10,11 +10,13 @@
 python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
 ```
 
+加上 `--check` 时，若配对检查未达标或 32K 计时请求无效，脚本会返回非零退出码。该检查不对耗时降幅设定阈值。
+
 [measurements.json](measurements.json) 中的 `models` 按模型名称组织。数据中的 `fused` 表示 InQuant_DCU。各项 `passed` 的阈值和汇总条件见[配对检查的判定规则](../DCU_DELIVERY_SUMMARY.md#配对检查的判定规则)。
 
 | 字段 | 记录内容与算法 |
 | --- | --- |
-| `math` | `bf16` 和 `fused` 按相同题序记录 0 或 1。正确率为 1 的个数除以题数 |
+| `math` | `bf16` 和 `fused` 按相同题序记录 0 或 1。正确率为 1 的个数除以题数。详见 [GSM8K 与 MATH-500 判分规则](../DCU_DELIVERY_SUMMARY.md#精度评测) |
 | `ruler` | 每行按 BF16 / InQuant_DCU 排列。分别计算 `niah_multikey_1` 和 `vt` 的逐题平均分，再对两项等权平均 |
 | `e2e.arms` | 每条计时记录依次为输入 token 数、输出 token 数、口令是否命中和端到端耗时（秒）。`warmups` 单独记录预热次数 |
 | `snapkv.requests` | 每行依次为输入 token 数、输出 token 数、SnapKV 有效 KV 字节数和 InQuant_DCU 有效 KV 字节数。每款模型两次配对的字节数一致 |

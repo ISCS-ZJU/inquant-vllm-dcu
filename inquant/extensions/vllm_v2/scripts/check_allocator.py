@@ -66,7 +66,7 @@ def check_allocator(value_group_size=64):
     from vllm.plugins import load_general_plugins
 
     runtime = {"platform": type(current_platform).__name__, "torch": torch.__version__,
-               "vllm": version("vllm")}
+               "vllm": version("vllm"), "vllm_hcu": version("vllm_hcu")}
     from vllm_hcu.compatibility import ensure_vllm_compatible
 
     if not type(current_platform).__module__.startswith("vllm_hcu."):
@@ -76,7 +76,11 @@ def check_allocator(value_group_size=64):
     if (compatible.upstream_sha != lock["community_vllm"]
             or compatible.opendas_sha != lock["opendas_vllm"]):
         raise RuntimeError(f"Unexpected HCU integration baseline: {compatible.detail()}")
-    runtime.update(asdict(compatible))
+    # The plugin declares its target SHAs. Installed build versions come from distribution metadata.
+    runtime["plugin_baseline"] = asdict(compatible)
+    runtime["matches_tested_builds"] = all(
+        runtime[name] == lock["hcu_live_tested"][name] for name in ("vllm", "vllm_hcu")
+    )
     runtime["torch_hip"] = torch.version.hip
     runtime["dtk_version"] = os.getenv("DTK_VERSION")
     runtime["rocm_path"] = os.getenv("ROCM_PATH")
@@ -89,13 +93,17 @@ def check_allocator(value_group_size=64):
     from vllm.v1.kv_cache_interface import FullAttentionSpec
     from inquant_vllm_v2.backend import InQuantBackend
 
-    assert AttentionBackendEnum.CUSTOM.get_class() is InQuantBackend
+    if AttentionBackendEnum.CUSTOM.get_class() is not InQuantBackend:
+        raise RuntimeError("CUSTOM attention backend is not InQuantBackend")
     b, h, d = 64, 4, 128
     spec = FullAttentionSpec(block_size=b, num_kv_heads=h, head_size=d, dtype=torch.bfloat16)
     packed = InQuantBackend.customize_spec(spec)
-    assert spec.page_size_bytes == 131_072
-    assert packed.page_size_bytes == {32: 32_000, 64: 29_952}[value_group_size]
-    assert FullAttentionSpec.merge([packed, packed]) == packed
+    if spec.page_size_bytes != 131_072:
+        raise RuntimeError(f"Unexpected BF16 page size: {spec.page_size_bytes}")
+    if packed.page_size_bytes != {32: 32_000, 64: 29_952}[value_group_size]:
+        raise RuntimeError(f"Unexpected packed page size: {packed.page_size_bytes}")
+    if FullAttentionSpec.merge([packed, packed]) != packed:
+        raise RuntimeError("Merging identical cache specs changed the packed layout")
     page = packed.page_size_bytes
     count = 7
     raw = torch.zeros(count * page * 2, dtype=torch.int8)
@@ -111,21 +119,29 @@ def check_allocator(value_group_size=64):
         for descriptor in descriptors
     )
 
-    assert first.dtype == torch.uint8
-    assert first.shape == (count, 1, 1, page)
-    assert first.stride(0) == page * 2
+    for view in (first, second):
+        if view.dtype != torch.uint8 or view.shape != (count, 1, 1, page) or view.stride(0) != page * 2:
+            raise RuntimeError(f"Invalid packed cache view: {view.dtype}, {view.shape}, {view.stride()}")
     block_pool = BlockPool(count, enable_caching=False, hash_block_size=b)
-    blocks = block_pool.get_new_blocks(count - 1)
-    physical_id = blocks[0].block_id
-    first[physical_id, 0, 0].fill_(0xAB)
-    assert (second == 0).all()
-    block_pool.free_blocks([blocks[0]])
-    assert block_pool.get_new_blocks(1)[0].block_id == physical_id
+    physical_id = check_block_reuse(block_pool, count, first, second)
     return {
         "runtime": runtime, "value_group_size": value_group_size,
         "bf16_page_bytes": spec.page_size_bytes, "packed_page_bytes": page,
         "shape": list(first.shape), "stride": first.stride(0), "physical_id_reused": physical_id,
     }
+
+
+def check_block_reuse(block_pool, count, first, second):
+    blocks = block_pool.get_new_blocks(count - 1)
+    physical_id = blocks[0].block_id
+    first[physical_id, 0, 0].fill_(0xAB)
+    if not (second == 0).all():
+        raise RuntimeError("Writing the first layer changed the neighboring cache view")
+    block_pool.free_blocks([blocks[0]])
+    reused = block_pool.get_new_blocks(1)[0].block_id
+    if reused != physical_id:
+        raise RuntimeError(f"Expected freed physical block {physical_id}, got {reused}")
+    return reused
 
 
 if __name__ == "__main__":

@@ -299,7 +299,9 @@ def main():
         final_bytes = cache_bytes(cache)
         final_stats = snapkv_cache_stats(cache, final_bytes)
         peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
-        score = score_row(row, prediction)
+        finish_reason = ("fixed_length" if config["fixed_output_length"] else
+                         "eos" if generated[-1] in eos_ids else "length")
+        score = score_row(row, prediction, finish_reason=finish_reason)
         record = {**metadata, "max_new_tokens": max_new_tokens, "grading": grading_protocol(row), "dataset": row["dataset"], "id": row["id"], "status": "ok",
                   "dataset_split": row.get("split", "synthetic" if row["dataset"] in ("passkey", "passkey32k") else "test"),
                   "dataset_fingerprint": row.get("dataset_fingerprint") or data_hash,
@@ -309,8 +311,7 @@ def main():
                   "correct": score == 1.0, "score": score,
                   "task": row.get("task"), "context_budget": row.get("context_budget"),
                   "benchmark_source": row.get("benchmark_source"),
-                  "finish_reason": "fixed_length" if config["fixed_output_length"] else
-                      ("eos" if generated[-1] in eos_ids else "length"),
+                  "finish_reason": finish_reason,
                   "e2e_s": elapsed, "ttft_s": ttft,
                   "excluded_observer_s": observer_seconds, "wall_with_observer_s": wall_seconds,
                   "tpot_s": (elapsed - ttft) / max(1, len(generated) - 1),

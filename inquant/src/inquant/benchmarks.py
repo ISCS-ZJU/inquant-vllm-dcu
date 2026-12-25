@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from .evaluation import fingerprint, grade
+from .evaluation import GSM8K_GRADER, fingerprint, grade
 
 RULER_REVISION = "c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a"
 RULER_TASKS = ("niah_single_1", "niah_single_2", "niah_single_3",
@@ -39,13 +39,15 @@ def ruler_score(prediction, answers, task):
     return float(any(matches)) if task.startswith("qa_") else sum(matches) / len(matches)
 
 
-def score_row(row, prediction):
+def score_row(row, prediction, *, finish_reason=None):
     if row["dataset"] == "ruler_v1":
         return ruler_score(prediction, row["answer"], row["task"])
-    return float(grade(row["dataset"], prediction, row["answer"]))
+    return float(grade(row["dataset"], prediction, row["answer"], finish_reason=finish_reason))
 
 
 def grading_protocol(row):
+    if row["dataset"] == "gsm8k":
+        return GSM8K_GRADER
     if row["dataset"] == "ruler_v1":
         return "ruler-v1-substring-all-or-part-v1"
     return "explicit-boxed-gsm8k+math-verify-0.8.0"

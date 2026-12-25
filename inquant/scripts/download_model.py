@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the official checkpoint with streaming GET and LFS SHA256 verification.
+"""Download a checkpoint and verify LFS SHA256 or the upstream Git blob ID.
 
 Useful on proxies which strip the Hub HEAD metadata used by snapshot_download.
 Only public model files are fetched; credentials and signed redirect URLs are not logged.
@@ -17,12 +17,31 @@ from huggingface_hub import HfApi
 import requests
 
 
-def sha256(path):
+def verified_digest(path, item):
+    """Return the manifest SHA-256 only if the file matches this Hub object."""
+    if not path.is_file() or path.stat().st_size != item.size:
+        return None
     h = hashlib.sha256()
+    if not item.lfs:
+        blob = hashlib.sha1(usedforsecurity=False)
+        blob.update(f"blob {item.size}\0".encode("ascii"))
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
             h.update(chunk)
-    return h.hexdigest()
+            if not item.lfs:
+                blob.update(chunk)
+    matches = h.hexdigest() == item.lfs.sha256 if item.lfs else blob.hexdigest() == item.blob_id
+    return h.hexdigest() if matches else None
+
+
+def partial_path(path, item):
+    # Only resume transfers of the same content, including across revisions.
+    identity = item.lfs.sha256 if item.lfs else getattr(item, "blob_id", None)
+    if (not identity or len(identity) != (64 if item.lfs else 40)
+            or any(c not in "0123456789abcdef" for c in identity)):
+        raise ValueError(f"Missing or invalid Hub content ID for {item.rfilename}")
+    # Bound the suffix on Windows. Promotion always verifies the full ID.
+    return path.with_name(f"{path.name}.{identity[:24]}.partial")
 
 
 def main():
@@ -44,13 +63,15 @@ def main():
         entries = []
         for item in selected:
             path = root / item.rfilename
-            if path.exists() and path.stat().st_size == item.size:
+            # Small Git objects go through the pinned Hub URL and blob check below.
+            if not item.lfs or (path.exists() and path.stat().st_size == item.size):
+                continue
+            partial = partial_path(path, item)
+            if partial.exists() and partial.stat().st_size >= item.size:
                 continue
             urls = f"https://huggingface.co/{args.repo}/resolve/{info.sha}/{item.rfilename}?download=true"
-            if item.lfs:
-                urls = f"https://modelscope.cn/models/{args.repo}/resolve/master/{item.rfilename}\t" + urls
-            entries.append(urls + f"\n dir={path.parent}\n out={path.name}.partial\n"
-                           + (f" checksum=sha-256={item.lfs.sha256}\n" if item.lfs else ""))
+            urls = f"https://modelscope.cn/models/{args.repo}/resolve/master/{item.rfilename}\t" + urls
+            entries.append(urls + f"\n dir={path.parent}\n out={partial.name}\n checksum=sha-256={item.lfs.sha256}\n")
         transfers = Path(args.manifest).parent / "model_download.aria2.txt"
         transfers.parent.mkdir(parents=True, exist_ok=True)
         transfers.write_text("\n".join(entries), encoding="utf-8")
@@ -64,19 +85,20 @@ def main():
     def download(item):
         path = root / item.rfilename
         path.parent.mkdir(parents=True, exist_ok=True)
-        expected_hash = item.lfs.sha256 if item.lfs else None
-        if path.exists() and path.stat().st_size == item.size and (not expected_hash or sha256(path) == expected_hash):
+        partial = partial_path(path, item)
+        digest = verified_digest(path, item)
+        if digest:
             print("verified existing " + item.rfilename, flush=True)
-            return {"file": item.rfilename, "bytes": item.size, "sha256": expected_hash or sha256(path)}
-        partial = path.with_suffix(path.suffix + ".partial")
-        if partial.exists() and partial.stat().st_size == item.size:
-            digest = sha256(partial)
-            if not expected_hash or digest == expected_hash:
-                partial.replace(path)
-                print("verified " + item.rfilename, flush=True)
-                return {"file": item.rfilename, "bytes": item.size, "sha256": digest}
+            return {"file": item.rfilename, "bytes": item.size, "sha256": digest}
+        digest = verified_digest(partial, item)
+        if digest:
+            partial.replace(path)
+            print("verified " + item.rfilename, flush=True)
+            return {"file": item.rfilename, "bytes": item.size, "sha256": digest}
         for attempt in range(5):
             offset = partial.stat().st_size if partial.exists() else 0
+            if offset >= item.size:
+                offset = 0  # An invalid complete file must be fetched again from byte zero.
             headers = {"Range": f"bytes={offset}-"} if offset else {}
             try:
                 url = f"https://huggingface.co/{args.repo}/resolve/{info.sha}/{item.rfilename}?download=true"
@@ -96,11 +118,9 @@ def main():
                                 if offset - last_report >= 512 * 1024 * 1024:
                                     print(f"{item.rfilename}: {offset}/{item.size}", flush=True)
                                     last_report = offset
-                if partial.stat().st_size != item.size:
-                    raise ValueError("Incomplete download")
-                digest = sha256(partial)
-                if expected_hash and digest != expected_hash:
-                    raise ValueError("Checkpoint SHA256 mismatch")
+                digest = verified_digest(partial, item)
+                if not digest:
+                    raise ValueError("Checkpoint size or content ID mismatch")
                 partial.replace(path)
                 print("verified " + item.rfilename, flush=True)
                 return {"file": item.rfilename, "bytes": item.size, "sha256": digest}

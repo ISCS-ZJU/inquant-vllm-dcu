@@ -33,7 +33,7 @@ jobs:
         run: python -m pytest -q inquant/tests/test_triton_reduce.py
       - name: Recompute release metrics
         run: |
-          python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py > "$RUNNER_TEMP/dcu-delivery.json"
+          python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py --check > "$RUNNER_TEMP/dcu-delivery.json"
           python -B inquant/extensions/vllm_v2/turboquant/verify_runtime.py --installed
           python -B inquant/extensions/vllm_v2/turboquant/evidence/verify.py
           python -B inquant/extensions/vllm_v2/turboquant/evidence/verify_quality.py --check-tables
