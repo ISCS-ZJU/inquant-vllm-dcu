@@ -37,11 +37,17 @@ GSM8K 和 MATH-500 分别报告 1,319 题和 500 题的正确率。32K RULER 仅
 | Qwen3-32B | TQ4 | 93.18% | 86.20% | 100.00% | 99.88% | 99.94% |
 | Qwen3-32B | TQ3 | 93.10% | 84.00% | 100.00% | 99.72% | 99.86% |
 
-BF16 和 InQuant_DCU 的[逐题得分](../../evidence/measurements.json)可用于复算精度。TQ4 和 TQ3 在本页提供各任务的汇总成绩。下方 CSV 记录 32K 合成口令检索的选参、计时和显存数据。
+[BF16 和 InQuant_DCU 的逐题得分](../../evidence/measurements.json)与 [TQ4 和 TQ3 的逐题得分](quality.json)均按各任务的题目顺序排列。`quality.json` 中，GSM8K 和 MATH-500 每题用 0 或 1 表示答错或答对。RULER 每个数字除以 5 得到该题得分。多键检索只有 0 和 5 两种取值，变量追踪可取 0 至 5。
+
+在仓库根目录运行以下命令，可从已有判分复算四种方法的精度，并逐项核对本页和首页的百分比。复算不需要模型权重，也不会重新生成答案或判题。
+
+```bash
+python -B inquant/extensions/vllm_v2/turboquant/evidence/verify_quality.py --check-tables
+```
 
 ## 32K KV 占用
 
-下表按 MiB 列出单请求生成结束时各卡合计的有效 KV 占用。括号内为 InQuant_DCU 相对该列方法节省的比例，按 `(1 − InQuant_DCU 字节数 / 该方法字节数) × 100%` 计算。百分比使用未舍入的字节数，统计范围不含空闲缓存池、模型权重和临时工作区。
+下表列出请求结束时各卡合计的[有效 KV 占用](../../DCU_DELIVERY_SUMMARY.md#32k-有效-kv-占用)，单位为 MiB。括号内是 InQuant_DCU 相对该列方法节省的比例，按原始字节数计算。
 
 | 模型 | InQuant_DCU | BF16 | SnapKV | TQ4 | TQ3 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -73,11 +79,14 @@ BF16 和 InQuant_DCU 的[逐题得分](../../evidence/measurements.json)可用�
 
 以 Qwen2.5-7B 的 h1 为例，InQuant_DCU 的中位耗时为 5.961729 秒，TQ4 为 7.892992 秒，TQ3 为 8.259582 秒。InQuant_DCU 相对 TQ4 和 TQ3 的耗时变化分别为 −24.47% 和 −27.82%。
 
+按同一公式对四轮中的 BF16 计时记录复算，InQuant_DCU 相对 BF16 的耗时平均降低 **0.34%**。可用下方 `--details` 命令查看各模型的结果。
+
 ## 计时与参数
 
-- **计时范围**从向 vLLM 提交已分词的输入开始，到收到第 128 个生成 token 结束，包括调度、预填充、KV 缓存处理和解码。模型加载、分词和预热均在计时范围之外。
-- **运行条件**按模型固定。四种方法使用相同的 BF16 权重、卡组、输入、输出长度和每卡 KV 池预算。使用 vLLM Model Runner V2 和 eager 模式，每页 64 个 token，每次只处理一个请求。
-- **参数选择**按模型独立进行。BF16 使用一组配置，InQuant_DCU 测试四组解码 tile 和每批封存页数的组合，TQ4 和 TQ3 各测试四种 KV 分区数。每组预热 2 次、计时 5 次。各方法选取中位耗时最短的有效配置，若相同则选排列在前的配置。选参耗时不计入上表。
+表中数据对应[实测源码与参数清单](https://github.com/ISCS-ZJU/inquant-vllm-dcu/blob/39f7c10607bbcd33ef54b2aa860d52cb7508a722/inquant/extensions/vllm_v2/turboquant/runtime.json)。实测时由计时脚本加载融合算子，现已将这些算子纳入安装包，并补充边界检查。仓库保留实测数值，尚未在海光 DCU 上重新计时。
+
+- **计时条件**见[32K 端到端耗时](../../DCU_DELIVERY_SUMMARY.md#32k-端到端耗时)。四种方法都以收到第 128 个生成 token 为计时终点。
+- **参数选择**按模型独立进行。BF16 使用一组配置，InQuant_DCU 测试四组解码 tile 和每批封存页数的组合，TQ4 和 TQ3 各测试四种 KV 分区数。每组预热 2 次、计时 5 次。各方法选取中位耗时最短的有效配置，若相同则选排列在前的配置。选参与四轮计时分开执行，选参耗时不计入上表。
 - **四轮计时**使用两组口令。h1、h2 使用 5 个未参与选参的口令，o1、o2 交替使用选参时的 2 个口令。h1、o1 按 BF16、InQuant_DCU、TQ4、TQ3 的顺序运行，h2、o2 按相反顺序运行。每轮每种方法独立预热 2 次、计时 5 次。实际运行顺序见[轮次安排](../README.md#负载与执行顺序)，CSV 的行序仅用于组织数据。
 
 ## 复算端到端耗时
@@ -95,4 +104,4 @@ python -B inquant/extensions/vllm_v2/turboquant/evidence/verify.py --details
 | [screening.csv](screening.csv) | 每款模型 13 组候选配置的端到端耗时中位数，单位为秒 |
 | [measurements.csv](measurements.csv) | 六款模型、四轮、四种方法的 96 组记录。每组含 5 次端到端耗时（秒）、每卡有效 KV 占用和显存分配峰值（字节） |
 
-[复算脚本](verify.py)核对三份 CSV 的 SHA-256、选参结果和全部 480 次计时，并从中提取 InQuant_DCU 和 TQ4 的 240 次计时单独核对摘要。`--details` 另列每轮 InQuant_DCU、TQ4 和 TQ3 的中位耗时及两项耗时变化。
+[复算脚本](verify.py)检查 CSV 的文件摘要和选参结果，再用逐请求耗时计算各轮的相对变化。`--details` 另列四种方法的耗时中位数和相对 BF16、TQ4、TQ3 的变化。

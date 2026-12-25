@@ -8,8 +8,6 @@
     "python": "3.12.12",
     "dtk": "26.10",
     "hip": "7.2.26365",
-    "registry_image_digest": "sha256:302768742b804cb6bc4cdaa039726e3e6594b2ef682f80d98602ecbe13060244",
-    "local_image_id": "sha256:a8e6472d815dd15e9e7f399ed88644b5a54ec4c1e19962bf10427e353c00f387",
     "vllm": "0.28.1+dtk2610.torch2110.2610191943.g29071f",
     "vllm_hcu": "0.28.1rc1.dev491+dtk2610.torch2110.2611201702.g52c7bf",
     "torch": "2.11.0+dtk2610.2611121723.gc86da8",
@@ -21,11 +19,6 @@
     "triton_turboquant_store.py": "6e6e2fe74a307d40f0be786ccbaea76d989e3c7b5985f3144a5218c61bf6d902",
     "hcu_original": "ccdefbb292397d09d0e63dc23bd35461be0c45a1354810d72721a2a0efc390d9",
     "hcu_dispatch_copy": "2c34bf33ebaa167e4c8bb9ea91d80fd0c94a4198824ec1214c43ed7725045ee4"
-  },
-  "inquant_environment": {
-    "INQUANT_V2_TRITON_K_RECONSTRUCTION": "1",
-    "INQUANT_V2_TRIAL_FUSED_KEY_CODEC": "1",
-    "INQUANT_V2_TRIAL_DECODE_TAIL": "1"
   },
   "models": {
     "Qwen2.5-7B-Instruct": {
@@ -93,21 +86,21 @@
     "inquant/__init__.py": "27e12620ba2f69ed6e633b9c46629194db7bc8898fcf29da284df23e03839bf3",
     "inquant/codec.py": "627fb310cd58dc06e45611c4478b4b7e950d710462208a45b0c227f89a6a123d",
     "inquant/paged_kv/__init__.py": "c37c80f050b167b088e881c37ffc254caccca637dde1d04b9c77a00d7ee0c8a6",
-    "inquant/triton_attention.py": "89d839554b192897415691aab02e93611394a05eaae9ad9c0d5550e35f468eb7",
+    "inquant/paged_kv/_fused_key_codec.py": "b84bdc11ae0b41deb48fae3b8cd1afdbf45ddc08a0f95bb0950796708e699757",
+    "inquant/paged_kv/_k_reconstruction.py": "ae39b1dfddc48ea77d21d4b0d5013403a107de0ab0bb52b7c0f11d153f04aa77",
+    "inquant/paged_kv/kernels.py": "926438e23bd2b0aca731ce8a4ef20ade14b0ceb09cbcad1b1b77f276001d08c3",
+    "inquant/paged_kv/layout.py": "59f944bd849cdb397e72fec69548300951f13e5c65bde7e257ed169b99694a0e",
+    "inquant/paged_kv/packing.py": "77374bbf32f733bfa1ec6f762d0c820c701bc2be1716faa6872f8ae44987c625",
+    "inquant/triton_attention.py": "86f081dfdcebe3d7c983292857ee4fab81045416864a0ada4bb8cfa54eaa8ef1",
     "inquant/triton_selection.py": "039bf183c6858561619805dfd63393af419f04d1d67a3fb7751674676d06d037",
     "inquant/value_codec.py": "ee08b07b2d2dd31d5f54acbc83f10dd94443043188a82dabfd70c7c5f0dc0c44",
     "inquant_vllm_v2/__init__.py": "cce86a224d937ea7b0f01ce8f15feae3ce8771a162c3744fd6977f6f9db86f17",
     "inquant_vllm_v2/backend.py": "e98ebfbf50d18b6f3c226ecabec69b432ee13868ba0cc0384d2425ba319762e2",
-    "inquant_vllm_v2/report.py": "70a94fdf6422112e8ff31fde2eb076cc4808d7161fdf96757fcc17f565b57ca0",
-    "inquant/paged_kv/_trial_fused_key_codec.py": "75b73169c8cb52dae5481b72d73978bc0ad325dd89774e8844745d8a2ebf03cc",
-    "inquant/paged_kv/_trial_k_reconstruction.py": "16085fee115f7b4094c8d1d0a2a9253607bb1199277c5b1038d50951f8df3bcc",
-    "inquant/paged_kv/kernels.py": "d98ba237f5b90ff790812a80ff0994a6dd32a950641b9312340047b2d931afaa",
-    "inquant/paged_kv/packing.py": "77374bbf32f733bfa1ec6f762d0c820c701bc2be1716faa6872f8ae44987c625",
-    "inquant/paged_kv/layout.py": "4e2fbacaf48870d8e2bc49fba20b7f716bb0c1d1bcb09b7cbed4ace9906c5e3a",
-    "inquant_vllm_v2/paged_attention.py": "534f5f9a6832da976ed7111361ddd78f0c3573540b62a30c5ea5e3b710373c0e"
+    "inquant_vllm_v2/paged_attention.py": "ee77bb3ab0670e86ab8b656063557936b4a4534b3d1d41cb77c43c7bf658c3ad",
+    "inquant_vllm_v2/report.py": "70a94fdf6422112e8ff31fde2eb076cc4808d7161fdf96757fcc17f565b57ca0"
   },
   "scripts_sha256": {
     "check_tensor_parallel.py": "ceabf4f738da4f093e677fbe2feb791fda60cd762f3df5a85cd3249405b34bc4",
-    "run_validation.py": "b37daaee6196132a3dbd441c82c27306ab5cd6c73b37359473d3e5901e13c042"
+    "run_validation.py": "312a3367b16291f5e4daa5ad36c170e3684629abf61e0f83605faa5655d38fbc"
   }
 }

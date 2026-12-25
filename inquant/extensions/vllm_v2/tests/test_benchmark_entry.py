@@ -118,7 +118,8 @@ def test_dcu_audit_records_exit_even_with_missing_or_invalid_report(tmp_path, mo
     monkeypatch.setattr(run_dcu_audit.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=child_code))
 
     assert execute([Step("operators", ("unused",))], tmp_path, {}) == (child_code or 1)
-    started, finished = [json.loads(line) for line in (tmp_path / "steps.jsonl").read_text().splitlines()]
+    lines = (tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()
+    started, finished = [json.loads(line) for line in lines]
     assert started["status"] == "running"
     assert finished["status"] == "finished" and finished["return_code"] == child_code
     assert finished["operator_report_error"]

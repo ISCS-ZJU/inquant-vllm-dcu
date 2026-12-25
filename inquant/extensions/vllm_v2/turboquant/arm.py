@@ -1,7 +1,6 @@
 """Child process for a single 32K method and round, launched by run_32k.py."""
 import asyncio
 import json
-import os
 import sys
 
 import run_validation as val
@@ -51,8 +50,6 @@ def main():
     cfg = MODELS[model]
     if block not in ROUNDS or sys.argv[1:] != validation_args(model, block, method, args.model, args.output):
         raise ValueError("Unexpected frozen validation arguments")
-    if method == "iq" and any(os.getenv(k) != v for k, v in RUNTIME["inquant_environment"].items()):
-        raise RuntimeError("Missing InQuant kernel options")
     arch = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
     expected = (cfg.kv_heads // cfg.tp, 128, cfg.layers)
     if (arch["num_attention_heads"] != cfg.heads

@@ -1,4 +1,4 @@
-"""Prepare and score a paired English long-document QA pilot with Runner V2."""
+"""Prepare and score a separate NarrativeQA/Qasper pilot with Runner V2."""
 import argparse
 import asyncio
 from collections import Counter

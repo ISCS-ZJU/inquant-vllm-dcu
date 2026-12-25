@@ -1,4 +1,4 @@
-"""Trial kernel for packing K codes and forming BF16 reconstruction residuals."""
+"""Pack K codes and compute BF16 reconstruction residuals in one Triton kernel."""
 import torch
 import triton
 import triton.language as tl
@@ -78,7 +78,7 @@ def _candidate(keys, original_dtype, statistics, scales4, scales8, pairs):
 def encode_adaptive(keys, *, finite_checked=False):
     """Use the reference statistics and donor mapping for both K candidates."""
     if keys.dtype != torch.bfloat16 or not keys.is_cuda or keys.shape[-1] != 128:
-        raise ValueError("The trial expects 128-channel BF16 CUDA keys")
+        raise ValueError("Expected 128-channel BF16 keys on the device")
     x32 = _checked_float32(keys, finite_checked=finite_checked)
     config = CodecConfig(salient_fraction=8 / 128, donor_policy="min_error", donor_backend="triton")
     statistics = _channel_statistics(x32, config)

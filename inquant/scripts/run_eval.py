@@ -85,7 +85,7 @@ def parse_workload():
     p.add_argument("--resume", action="store_true", help="Resume matching complete JSONL records without overwriting")
     p.add_argument("--min-free-gib", type=float, default=24, help="Fail early if the selected GPU lacks this much free memory")
     args = p.parse_args()
-    config = json.loads(args.config.read_text())
+    config = json.loads(args.config.read_text(encoding="utf-8"))
     if args.model:
         config["model"] = args.model
     if args.compression_ratio is not None:
@@ -132,7 +132,7 @@ def write_results(args, config, rows, metadata, data_hash, check_implementation,
         print("All requested records are already complete.", flush=True)
         return
     mode = "a" if args.resume and path.exists() else "x"
-    with path.open(mode) as target:
+    with path.open(mode, encoding="utf-8") as target:
         for _ in range(config["warmup_runs"]):
             generate(rows[0])
         for repeat in range(config["repeats"]):
@@ -234,7 +234,7 @@ def main():
     data_hash = fingerprint(rows)
     download_manifest = Path(config["model"]) / "inquant_download_manifest.json"
     if download_manifest.exists():
-        downloaded = json.loads(download_manifest.read_text())
+        downloaded = json.loads(download_manifest.read_text(encoding="utf-8"))
         metadata["model_revision"] = downloaded["revision"]
         metadata["model_repo"] = downloaded["repo"]
 

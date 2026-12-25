@@ -90,5 +90,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     stats = json.dumps(run(args.comparison_tokens, args.long_tokens), indent=2) + "\n"
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(stats)
+    args.output.write_text(stats, encoding="utf-8")
     print(stats, end="")

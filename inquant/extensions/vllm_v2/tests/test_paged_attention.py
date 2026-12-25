@@ -482,3 +482,40 @@ def test_mismatched_continuation_and_profile_keep_old_state():
     with pytest.raises(RuntimeError, match="request state"):
         state.forward(data, data, data, cache, PageStep(1, 1, 4, torch.tensor([4])), output)
     assert state.tokens == 1 and state.decode_calls == 0
+
+
+@pytest.mark.parametrize("context", [2, 4, 62, 63])
+def test_fused_append_precedes_page_sealing(monkeypatch, context):
+    """The fused path passes a new token once and seals only after writing it."""
+    layout = PageLayout(64, 1)
+    state = PagedAttention(layout, 128 ** -0.5, mode="fused", workspace=object())
+    page_ids = torch.tensor([0], dtype=torch.int32)
+    pool = torch.zeros((1, layout.page_bytes), dtype=torch.uint8)
+    query = torch.zeros((1, 1, 128), dtype=torch.bfloat16)
+    key, value = query + 2, query + 3
+    state.allocate_aux(query)
+    state.dense.zero_()
+    state.first_page = 0
+    state.tokens = context
+    events = []
+
+    def decode(q, pages, ids, dense, count, tail, sink, spec, workspace, scale, out, **options):
+        assert (count, tail, sink) == (0, context + 1, min(context + 1, 4))
+        assert options["input_precision"] == "ieee"
+        assert dense[:, :, 4 + context].count_nonzero() == 0
+        k, v = options["append"]
+        assert k.data_ptr() == key.data_ptr() and v.data_ptr() == value.data_ptr()
+        dense[0, :, 4 + context].copy_(k[0])
+        dense[1, :, 4 + context].copy_(v[0])
+        events.append("append")
+        return out.zero_()
+
+    def seal(keys, values, *args, **kwargs):
+        assert torch.equal(keys[0, :, -1], key[0])
+        assert torch.equal(values[0, :, -1], value[0])
+        events.append("seal")
+
+    monkeypatch.setitem(sys.modules, "inquant.paged_kv.kernels", SimpleNamespace(paged_decode=decode))
+    monkeypatch.setattr(state, "_seal", seal)
+    state.forward(query, key, value, pool, PageStep(1, context, 0, page_ids), torch.empty_like(query))
+    assert events == (["append", "seal"] if context == 63 else ["append"])

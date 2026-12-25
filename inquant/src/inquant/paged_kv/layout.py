@@ -120,16 +120,20 @@ def pack_pages(keys, values, layout, *, uniform=False, donor_backend="torch",
     return result
 
 
-def _key_reconstruction_mse(keys_fp32, packed_key):
+def _key_reconstruction_mse(keys_fp32, packed_key, donor_backend):
     # 先按参考解包的 BF16 精度还原，再用 FP32 比较整页每个 head 的误差。
-    residual = packed_key.dequantize(torch.bfloat16).float()
+    if donor_backend == "triton":
+        from ._k_reconstruction import reconstruct_keys
+        residual = reconstruct_keys(packed_key).float()
+    else:
+        residual = packed_key.dequantize(torch.bfloat16).float()
     return residual.sub_(keys_fp32).square_().mean(dim=(-2, -1))
 
 
 @torch.no_grad()
 def pack_adaptive_pages(keys, values, layout, *, donor_backend="torch", value_backend="torch", share_key_work=False,
                         key_writer="torch", _finite_keys_checked=False):
-    """Seal reference pages and return the per-head decision and two FP32 MSEs."""
+    """Seal adaptive pages and return the per-head decision and two FP32 MSEs."""
     _check_page_shapes(keys, values, layout)
     if keys.dtype != torch.bfloat16:
         raise ValueError("Adaptive borrow pairs require BF16 keys")
@@ -139,17 +143,23 @@ def pack_adaptive_pages(keys, values, layout, *, donor_backend="torch", value_ba
         raise ValueError("Adaptive K writer must be torch or triton")
     with torch.profiler.record_function("inquant::adaptive_k_decision"):
         # 上层可一次检查预填充的全部 BF16 K。量化误差和 V 仍由各批检查。
-        if share_key_work:
-            eight, sixteen, keys_fp32 = quantize_borrow_candidates(
-                keys, donor_backend=donor_backend, _finite_checked=_finite_keys_checked)
+        if share_key_work and donor_backend == "triton":
+            from ._fused_key_codec import encode_adaptive
+            eight, sixteen, mse = encode_adaptive(keys, finite_checked=_finite_keys_checked)
         else:
-            eight = quantize(keys, _page_key_config(False, donor_backend, "min_error", 8),
-                             _finite_checked=_finite_keys_checked)
-            sixteen = quantize(keys, _page_key_config(False, donor_backend, "min_error", 16),
-                               _finite_checked=_finite_keys_checked)
-            keys_fp32 = keys.float()
-        mse = torch.stack((_key_reconstruction_mse(keys_fp32, eight),
-                           _key_reconstruction_mse(keys_fp32, sixteen)), dim=-1)
+            if share_key_work:
+                eight, sixteen, keys_fp32 = quantize_borrow_candidates(
+                    keys, donor_backend=donor_backend, _finite_checked=_finite_keys_checked)
+            else:
+                eight = quantize(keys, _page_key_config(False, donor_backend, "min_error", 8),
+                                 _finite_checked=_finite_keys_checked)
+                sixteen = quantize(keys, _page_key_config(False, donor_backend, "min_error", 16),
+                                   _finite_checked=_finite_keys_checked)
+                keys_fp32 = keys.float()
+            mse = torch.stack((
+                _key_reconstruction_mse(keys_fp32, eight, donor_backend),
+                _key_reconstruction_mse(keys_fp32, sixteen, donor_backend),
+            ), dim=-1)
         if not bool(torch.isfinite(mse).all()):
             raise ValueError("Adaptive K reconstruction MSE must be finite")
         # 页与 head 各自选择。相等时沿用 16 对，同页可以有不同对数。

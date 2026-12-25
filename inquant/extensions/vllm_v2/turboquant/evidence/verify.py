@@ -84,22 +84,29 @@ def measure(config, details):
     print("End-to-end time change (%), negative is faster")
     print("model,TQ4_h1,TQ4_h2,TQ4_o1,TQ4_o2,TQ4_mean,TQ3_mean")
     averages = []
+    bf16_means = []
     for name in MODELS:
         changes = {}
-        for method in (T4, T3):
+        for method in (BF, T4, T3):
             changes[method] = [change(seconds[name, r, IQ], seconds[name, r, method]) for r in ROUNDS]
         pair = mean(changes[T4]), mean(changes[T3])
         averages.append(pair)
+        bf16_means.append(mean(changes[BF]))
         print(name, *(f"{v:+.2f}" for v in (*changes[T4], *pair)), sep=",")
     print("Equal-weight mean", "", "", "", "", *(f"{mean(v):+.2f}" for v in zip(*averages)), sep=",")
 
     if details:
+        print("\nFour-round comparison against the paired BF16 requests (%)")
+        for name, value in zip(MODELS, bf16_means, strict=True):
+            print(f"{name},{value:+.2f}")
+        print(f"Equal-weight mean vs BF16,{mean(bf16_means):+.2f}")
         print("\nMedian times (s) and time changes (%)")
-        print("model,round,InQuant_DCU_s,TQ4_s,TQ3_s,vs_TQ4_pct,vs_TQ3_pct")
+        print("model,round,InQuant_DCU_s,TQ4_s,TQ3_s,vs_TQ4_pct,vs_TQ3_pct,BF16_s,vs_BF16_pct")
         for name, trial in product(MODELS, ROUNDS):
-            iq, tq4, tq3 = (seconds[name, trial, method] for method in (IQ, T4, T3))
+            iq, tq4, tq3, bf16 = (seconds[name, trial, method] for method in (IQ, T4, T3, BF))
             print(name, trial, f"{iq:.6f}", f"{tq4:.6f}", f"{tq3:.6f}",
-                  f"{change(iq, tq4):+.2f}", f"{change(iq, tq3):+.2f}", sep=",")
+                  f"{change(iq, tq4):+.2f}", f"{change(iq, tq3):+.2f}",
+                  f"{bf16:.6f}", f"{change(iq, bf16):+.2f}", sep=",")
 
 
 def main():

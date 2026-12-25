@@ -41,6 +41,8 @@ def test_plan_matches_recorded_arms(model, tmp_path, monkeypatch):
         assert args.keys == run_32k.KEYS[block[0]]
         if method == "iq":
             assert args.mode == "fused" and args.borrow_pairs == "adaptive"
+            assert args.share_adaptive_k and args.check_k_by_layer
+            assert args.donor == args.value_backend == args.adaptive_k_writer == "triton"
             assert args.tile == cfg.tile and args.seal_batch_pages == cfg.seal
             assert args.value_group_size == cfg.group and args.donor_policy == "min_error"
         elif method.startswith("tq"):
@@ -51,14 +53,26 @@ def test_plan_matches_recorded_arms(model, tmp_path, monkeypatch):
     assert not expected and not list(tmp_path.glob("*.log"))
 
 
-def test_operators_are_private_and_checked():
+def test_operator_hashes_cover_the_installed_sources(tmp_path, monkeypatch):
+    """Every measured operator lives in an installable package."""
     config = run_32k.RUNTIME
     verify_runtime.verify_source(config)
-    with verify_runtime.operators(config) as folder:
-        assert run_32k.environment("iq", folder)["PYTHONPATH"].split(os.pathsep)[0] == str(folder)
-        for name, expected in config["modules_sha256"].items():
-            verify_runtime.check_file(folder / name, expected)
-    assert not folder.exists()
+    for name in ("_fused_key_codec", "_k_reconstruction", "kernels", "packing", "layout"):
+        assert f"inquant/paged_kv/{name}.py" in config["modules_sha256"]
+    assert "inquant_vllm_v2/paged_attention.py" in config["modules_sha256"]
+    # A changed installed operator must fail the preflight even if the checkout matches.
+    from types import SimpleNamespace
+    from shutil import copytree
+    for package, source in verify_runtime.SOURCES.items():
+        copytree(source, tmp_path / package)
+    entry = SimpleNamespace(value="inquant_vllm_v2:register", load=lambda: lambda: None)
+    monkeypatch.setattr(verify_runtime.importlib.metadata, "entry_points", lambda **kw: [entry])
+    monkeypatch.setattr(verify_runtime.importlib.util, "find_spec",
+                        lambda package: SimpleNamespace(origin=str(tmp_path / package / "__init__.py")))
+    verify_runtime.verify_source(config, installed=True)
+    (tmp_path / "inquant/paged_kv/kernels.py").write_bytes(b"# stale installation")
+    with pytest.raises(ValueError, match="kernels.py"):
+        verify_runtime.verify_source(config, installed=True)
 
 
 def test_method_isolation(tmp_path, monkeypatch):
@@ -69,7 +83,9 @@ def test_method_isolation(tmp_path, monkeypatch):
         env = run_32k.environment(method, tmp_path)
         assert env["OMP_NUM_THREADS"] == "2"
         assert "INQUANT_V2_TILE" not in env and env["HIP_VISIBLE_DEVICES"] == "2"
-        assert ("INQUANT_V2_TRIAL_DECODE_TAIL" in env) == (method == "iq")
+        assert not any(key.startswith("INQUANT_") for key in env)
+        if method == "iq":
+            assert env["PYTHONPATH"] == run_32k.environment("bf16")["PYTHONPATH"]
         assert ("TQ_OVERLAY" in env) == method.startswith("tq")
         if method.startswith("tq"):
             assert env["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path)

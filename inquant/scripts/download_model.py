@@ -53,7 +53,7 @@ def main():
                            + (f" checksum=sha-256={item.lfs.sha256}\n" if item.lfs else ""))
         transfers = Path(args.manifest).parent / "model_download.aria2.txt"
         transfers.parent.mkdir(parents=True, exist_ok=True)
-        transfers.write_text("\n".join(entries))
+        transfers.write_text("\n".join(entries), encoding="utf-8")
         if entries:
             subprocess.run(["aria2c", "--continue=true", "--max-connection-per-server=16", "--split=16",
                             "--min-split-size=16M", "--max-concurrent-downloads=4", "--file-allocation=none",
@@ -114,8 +114,8 @@ def main():
         files = list(pool.map(download, selected))
     manifest = {"repo": args.repo, "revision": info.sha, "local_path": str(root), "files": files}
     Path(args.manifest).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.manifest).write_text(json.dumps(manifest, indent=2) + "\n")
-    (root / "inquant_download_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    Path(args.manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (root / "inquant_download_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print("DOWNLOAD_COMPLETE", flush=True)
 
 

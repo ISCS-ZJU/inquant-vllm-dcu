@@ -48,15 +48,15 @@ def download(url, path):
 
 
 def verify_upstream(path):
-    revision = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], text=True).strip()
+    revision = subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'], encoding='utf-8').strip()
     if revision != RULER_REVISION:
         raise ValueError(f'Expected NVIDIA/RULER {RULER_REVISION}; got {revision}')
     # 审计原始文件内容，下面会单独核验允许的 Git LFS 指针替换。
     changes = subprocess.check_output(['git', '-C', str(path), '-c', 'filter.lfs.process=', '-c', 'filter.lfs.clean=',
-                                       '-c', 'filter.lfs.required=false', 'diff', '--name-only', 'HEAD'], text=True)
+                                       '-c', 'filter.lfs.required=false', 'diff', '--name-only', 'HEAD'], encoding='utf-8')
     for changed in changes.splitlines():
         if changed == 'scripts/data/synthetic/json/english_words.json':
-            pointer = subprocess.check_output(['git', '-C', str(path), 'show', 'HEAD:' + changed], text=True)
+            pointer = subprocess.check_output(['git', '-C', str(path), 'show', 'HEAD:' + changed], encoding='utf-8')
             digest = pointer.split('oid sha256:', 1)[1].splitlines()[0]
             if sha256(path / changed) == digest:
                 continue
@@ -71,7 +71,7 @@ def fetch(args):
 
     verify_upstream(args.ruler_repo)
     corpus = args.ruler_repo / 'scripts/data/synthetic/json'
-    tasks = yaml.safe_load((args.ruler_repo / 'scripts/synthetic.yaml').read_text())
+    tasks = yaml.safe_load((args.ruler_repo / 'scripts/synthetic.yaml').read_text(encoding='utf-8'))
     selected = args.tasks or RULER_TASKS
     needs = set()
     if args.tasks is None or 'cwe' in selected:
@@ -80,7 +80,7 @@ def fetch(args):
         needs.add('PaulGrahamEssays.json')
     words = corpus / 'english_words.json'
     if words.name in needs and words.read_bytes().startswith(b'version https://git-lfs.github.com/spec/v1'):
-        pointer = words.read_text()
+        pointer = words.read_text(encoding='utf-8')
         expected = pointer.split('oid sha256:', 1)[1].splitlines()[0]
         asset = args.cache_dir / 'english_words.json'
         download(f'https://media.githubusercontent.com/media/NVIDIA/RULER/{RULER_REVISION}/scripts/data/synthetic/json/english_words.json', asset)
@@ -88,10 +88,10 @@ def fetch(args):
             raise ValueError('RULER Git LFS word-list checksum mismatch')
         words.write_bytes(asset.read_bytes())
     if words.name in needs:
-        json.loads(words.read_text())
+        json.loads(words.read_text(encoding='utf-8'))
     raw = args.cache_dir / 'essays' 
     essays_name = 'PaulGrahamEssays.json'
-    urls = (corpus / 'PaulGrahamEssays_URLs.txt').read_text().splitlines() if essays_name in needs else []
+    urls = (corpus / 'PaulGrahamEssays_URLs.txt').read_text(encoding='utf-8').splitlines() if essays_name in needs else []
 
     def fetch_essay(url):
         # Some hosts now require HTTPS. The source list and article identity
@@ -113,7 +113,7 @@ def fetch(args):
                 raise ValueError(f'Missing essay content: {resolved}')
             content = h.handle(str(font))
         else:
-            content = path.read_text()
+            content = path.read_text(encoding='utf-8')
         return {'url': url, 'resolved_url': resolved, 'sha256': sha256(path),
                 'name': name, 'content': content}
 
@@ -121,7 +121,8 @@ def fetch(args):
         essays = list(pool.map(fetch_essay, urls))
     essays.sort(key=lambda e: (e['name'].endswith('.html'), e['name']))
     if essays:
-        (corpus / essays_name).write_text(json.dumps({'text': ''.join(e.pop('content') for e in essays)}))
+        (corpus / essays_name).write_text(json.dumps({'text': ''.join(e.pop('content') for e in essays)}),
+                                         encoding='utf-8')
     qa_sources = {
         'qa_1': ('squad.json', 'https://rajpurkar.github.io/SQuAD-explorer/dataset/dev-v2.0.json'),
         'qa_2': ('hotpotqa.json', 'https://huggingface.co/datasets/namlh2004/hotpotqa/resolve/7e54db4656209750ff487f6fdf8e39a66dba136b/hotpot_dev_distractor_v1.json'),
@@ -129,7 +130,7 @@ def fetch(args):
     sources = dict(qa_sources[task] for task in selected if task in qa_sources)
     for name, url in sources.items():
         download(url, corpus / name)
-        json.loads((corpus / name).read_text())
+        json.loads((corpus / name).read_text(encoding='utf-8'))
     args.cache_dir.mkdir(parents=True, exist_ok=True)
     # Manual installation of a pinned, plain-text tokenizer resource. No
     # pickle models, downloader index, or downloader security overrides.
@@ -155,7 +156,7 @@ def fetch(args):
                 'dependencies': {name: version(name) for name in ('wonderwords', 'nltk', 'numpy', 'scipy', 'html2text', 'transformers')}}
     if args.tasks is not None:
         manifest['tasks'] = list(selected)
-    (args.cache_dir / 'corpus_manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (args.cache_dir / 'corpus_manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     print(json.dumps({'status': 'ready', 'essays': len(essays), 'cache_dir': str(args.cache_dir)}))
 
 
@@ -166,11 +167,11 @@ def write_dataset(rows, output, manifest):
     for row in rows:
         row['dataset_fingerprint'] = digest
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open('x') as target:
+    with output.open('x', encoding='utf-8') as target:
         for row in rows:
             target.write(json.dumps(row, ensure_ascii=False) + '\n')
     manifest.update({'dataset_fingerprint': digest, 'jsonl_sha256': sha256(output), 'n_samples': len(rows)})
-    output.with_suffix('.manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    output.with_suffix('.manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     print(json.dumps({'output': str(output), 'samples': len(rows), 'sha256': sha256(output)}), flush=True)
 
 
@@ -178,7 +179,7 @@ def ruler(args):
     import yaml
     from transformers import AutoTokenizer
     verify_upstream(args.ruler_repo)
-    corpus_manifest = json.loads((args.cache_dir / 'corpus_manifest.json').read_text())
+    corpus_manifest = json.loads((args.cache_dir / 'corpus_manifest.json').read_text(encoding='utf-8'))
     if corpus_manifest.get('tasks') is not None and not set(args.tasks) <= set(corpus_manifest['tasks']):
         raise ValueError('The corpus cache does not cover the requested tasks')
     for name, digest in corpus_manifest['corpus_sha256'].items():
@@ -187,7 +188,7 @@ def ruler(args):
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision, local_files_only=args.local_files_only)
     tok_hash = tokenizer_fingerprint(tokenizer)
     base = runpy.run_path(str(args.ruler_repo / 'scripts/data/synthetic/constants.py'))['TASKS']
-    tasks = yaml.safe_load((args.ruler_repo / 'scripts/synthetic.yaml').read_text())
+    tasks = yaml.safe_load((args.ruler_repo / 'scripts/synthetic.yaml').read_text(encoding='utf-8'))
     raw_dir = args.output.parent / (args.output.stem + '_upstream')
     env = {**os.environ, 'NLTK_DATA': str(args.cache_dir / 'nltk_data'), 'PYTHONHASHSEED': '0',
            'TOKENIZERS_PARALLELISM': 'false'}
@@ -209,7 +210,7 @@ def ruler(args):
         for key, value in config['args'].items():
             command += ['--' + key, str(value)]
         folder.mkdir(parents=True, exist_ok=True)
-        with (folder / (task + '.log')).open('w') as log:
+        with (folder / (task + '.log')).open('w', encoding='utf-8') as log:
             subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
         raw_rows = read_jsonl(folder / task / 'validation.jsonl')
         if len(raw_rows) != args.samples_per_task:

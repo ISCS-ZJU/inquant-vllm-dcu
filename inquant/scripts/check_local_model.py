@@ -9,7 +9,7 @@ def inspect_checkpoint(directory):
     root = Path(directory).expanduser().resolve()
     if not (root / 'config.json').is_file():
         raise ValueError(f'No config.json in {root}')
-    config = json.loads((root / 'config.json').read_text())
+    config = json.loads((root / 'config.json').read_text(encoding='utf-8'))
     family = config.get('model_type')
     if family not in ('qwen2', 'qwen3') or config.get('num_experts', 0):
         raise ValueError(f'Expected dense Qwen2 or Qwen3, found {family!r}')
@@ -18,7 +18,7 @@ def inspect_checkpoint(directory):
     indexes = [root / name for name in ('model.safetensors.index.json', 'pytorch_model.bin.index.json')
                if (root / name).is_file()]
     if indexes:
-        names = sorted(set(json.loads(indexes[0].read_text())['weight_map'].values()))
+        names = sorted(set(json.loads(indexes[0].read_text(encoding='utf-8'))['weight_map'].values()))
     else:
         names = [name for name in ('model.safetensors', 'pytorch_model.bin') if (root / name).is_file()]
     if not names:

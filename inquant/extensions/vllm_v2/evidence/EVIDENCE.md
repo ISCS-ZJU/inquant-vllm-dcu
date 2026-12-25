@@ -10,7 +10,7 @@
 python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
 ```
 
-[measurements.json](measurements.json) 中的 `models` 按模型名称组织。数据中的 `fused` 表示 InQuant_DCU。
+[measurements.json](measurements.json) 中的 `models` 按模型名称组织。数据中的 `fused` 表示 InQuant_DCU。各项 `passed` 的阈值和汇总条件见[配对检查的判定规则](../DCU_DELIVERY_SUMMARY.md#配对检查的判定规则)。
 
 | 字段 | 记录内容与算法 |
 | --- | --- |
@@ -62,6 +62,8 @@ python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
 
 ## LongBench
 
+以下结果按 [longbench.json](longbench.json) 中的 `qasper` 和 `musique` 记录汇总。[run_longqa.py](../scripts/run_longqa.py) 的 `prepare` 和 `summary` 使用 NarrativeQA 与 Qasper，不能直接生成下表。
+
 三个模型均使用两张海光 DCU（TP = 2）。每款模型测试 16 道 Qasper 和 16 道 MuSiQue 题目。每格依次列出 **BF16 / InQuant_DCU** 的结果。
 
 | 模型 | 平均 F1（× 100） | 命中全部事实要点的题数（共 32 题） |
@@ -70,6 +72,6 @@ python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
 | Qwen3-14B | 30.72 / 30.61 | 23 / 22 |
 | Qwen3-32B | 33.73 / 36.14 | 23 / 23 |
 
-[longbench.json](longbench.json) 的 `requests` 按题目顺序记录数据集名、F1 和是否命中全部事实要点。对照组使用 `bf16`。InQuant_DCU 在 Qwen3-8B 和 Qwen3-32B 上使用 `fused`，在 Qwen3-14B 上使用 `g32_fused`（V 组宽为 32）。将 32 道题的 F1 均值乘以 100 得到第二列，统计 `all_facts_matched` 为真的题数得到第三列。
+`requests` 按题目顺序记录数据集名、F1 和是否命中全部事实要点。对照组使用 `bf16`。InQuant_DCU 在 Qwen3-8B 和 Qwen3-32B 上使用 `fused`，在 Qwen3-14B 上使用 `g32_fused`（V 组宽为 32）。将 32 道题的 F1 均值乘以 100 得到第二列，统计 `all_facts_matched` 为真的题数得到第三列。
 
 项目生成的数值与复算代码采用 [MIT 许可证](../../../../LICENSE)。上游数据、模型和外部实现见[第三方声明](../../../../THIRD_PARTY_NOTICES.md)。

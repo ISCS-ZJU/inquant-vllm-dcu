@@ -165,6 +165,7 @@ class PagedAttention:
         self.sealed_pages = 0
         self.peak_tokens = 0
         self.prefill_calls = 0
+        # Counts math SDPA fallback splits, independent of vLLM chunked prefill.
         self.prefill_chunked_calls = 0
         self.decode_calls = 0
         self._adaptive_k_totals = None
@@ -239,7 +240,7 @@ class PagedAttention:
             keys, values = dense_tail.unbind()
         return keys.transpose(0, 1), values.transpose(0, 1)
 
-    def _decode(self, query, pool, step, tail, sink, output):
+    def _decode(self, query, pool, step, tail, sink, output, *, append=None):
         if self.mode == "fused":
             if self.workspace is None:
                 from inquant.triton_attention import SharedDecodeWorkspace
@@ -248,8 +249,8 @@ class PagedAttention:
             return paged_decode(
                 query, pool, step.block_table, self.dense, self.sealed_pages, tail, sink,
                 self.layout, self.workspace, self.scale, output,
-                # 海光 Triton 采用 ieee 精度模式。
-                input_precision="ieee", tile=self.tile,
+                # 海光 Triton 使用 ieee 精度模式。
+                input_precision="ieee", tile=self.tile, append=append,
             )
 
         keys, values = self._read_reference_kv(pool, step, tail, sink)
@@ -294,12 +295,14 @@ class PagedAttention:
             if n != 1 or step.context != self.tokens or step.first_page != self.first_page:
                 raise RuntimeError("InQuant request state does not match the V2 block table and sequence length")
             tail = self.tokens % b
-            self.dense[0, :, SINK_TOKENS + tail].copy_(key[0])
-            self.dense[1, :, SINK_TOKENS + tail].copy_(value[0])
-            if self.tokens < SINK_TOKENS:
-                self.dense[0, :, self.tokens].copy_(key[0])
-                self.dense[1, :, self.tokens].copy_(value[0])
-            self._decode(query, pool, step, tail + 1, min(SINK_TOKENS, self.tokens + 1), output[:1])
+            append = (key, value) if self.mode == "fused" else None
+            if append is None:
+                self.dense[0, :, SINK_TOKENS + tail].copy_(key[0])
+                self.dense[1, :, SINK_TOKENS + tail].copy_(value[0])
+                if self.tokens < SINK_TOKENS:
+                    self.dense[0, :, self.tokens].copy_(key[0])
+                    self.dense[1, :, self.tokens].copy_(value[0])
+            self._decode(query, pool, step, tail + 1, min(SINK_TOKENS, self.tokens + 1), output[:1], append=append)
             if tail + 1 == b:
                 # 边界 token 的 query 先读完整 BF16 tail。封页后下一 token 才读压缩页。
                 self._seal(self.dense[0, :, SINK_TOKENS:].unsqueeze(0),

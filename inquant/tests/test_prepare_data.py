@@ -34,8 +34,20 @@ def test_retrieval_uses_native_message_roles_and_local_tokenizer(tmp_path, monke
     monkeypatch.setattr(sys, 'argv', ['prepare_data', '--dataset', 'passkey', '--model', str(tmp_path),
         '--local-files-only', '--input-tokens', '1024', '--output', str(target)])
     module.main()
-    rows = [json.loads(line) for line in target.read_text().splitlines()]
+    rows = [json.loads(line) for line in target.read_text(encoding='utf-8').splitlines()]
     assert len(rows) == 3
     assert all(len(row['input_ids']) == 1024 for row in rows)
     assert all(row['dataset'] == 'passkey' for row in rows)
     assert len({row['dataset_fingerprint'] for row in rows}) == 1
+
+
+def test_benchmark_jsonl_round_trips_utf8(tmp_path, monkeypatch):
+    from inquant.evaluation import read_jsonl
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'scripts'))
+    from prepare_benchmarks import write_dataset
+
+    target = tmp_path / 'data.jsonl'
+    answer = '检索结果 ∑ café 🧪'
+    write_dataset([{'answer': answer}], target, {})
+    assert answer.encode('utf-8') in target.read_bytes()
+    assert read_jsonl(target)[0]['answer'] == answer

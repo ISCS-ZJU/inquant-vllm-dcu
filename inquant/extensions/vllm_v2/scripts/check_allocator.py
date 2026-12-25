@@ -72,7 +72,7 @@ def check_allocator(value_group_size=64):
     if not type(current_platform).__module__.startswith("vllm_hcu."):
         raise RuntimeError(f"Expected HCU platform, got {current_platform!r}")
     compatible = ensure_vllm_compatible()
-    lock = json.loads((Path(__file__).resolve().parents[1] / "runtime-lock.json").read_text())
+    lock = json.loads((Path(__file__).resolve().parents[1] / "runtime-lock.json").read_text(encoding="utf-8"))
     if (compatible.upstream_sha != lock["community_vllm"]
             or compatible.opendas_sha != lock["opendas_vllm"]):
         raise RuntimeError(f"Unexpected HCU integration baseline: {compatible.detail()}")

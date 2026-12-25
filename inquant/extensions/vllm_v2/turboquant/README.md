@@ -53,7 +53,9 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B \
 
 ## 海光后端与缓存格式
 
-**InQuant_DCU** 使用 K4/V2 自适应借槽。[verify_runtime.py](verify_runtime.py) 在临时目录中组合共用模块和[相关算子](ops/)，供 InQuant_DCU 计时进程及其 Worker 使用。算子涵盖 K 重建、融合编码、压缩页读写和解码尾页更新。
+**InQuant_DCU** 使用安装包中的 [K4/V2 算子](../../../src/inquant/paged_kv/)和[分页注意力](../src/inquant_vllm_v2/paged_attention.py)。开启 `--share-adaptive-k` 且使用 Triton 选择通道时，编码与重建误差计算合并执行。融合解码在同一次内核调用中更新尾页。常规运行和四轮计时共用这些模块，无需设置额外的算子开关。
+
+运行前，脚本对照 [runtime.json](runtime.json) 检查仓库文件和安装包中的全部计时模块。如果安装包与源码不一致，请从本仓库重新安装后再运行。下方输出中的 `iq` 表示 InQuant_DCU。
 
 **TurboQuant** 在首尾各两层保留 BF16 KV，其余层使用 TQ4 或 TQ3，并对 K 启用范数校正（NC）。[turboquant.py](turboquant.py) 为 TurboQuant 进程及其 Worker 创建 `vllm_hcu` 临时副本。副本只对指定 TurboQuant 缓存格式的层显式选择 vLLM 的 TurboQuant 后端，沿用 vLLM 的缓存写入与解码算子，无需修改已安装的插件。
 
@@ -65,11 +67,11 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B \
 - 每轮每种方法在指定输出目录中生成一份日志和一份 JSON，例如 `h1-iq.log` 和 `h1-iq.json`。JSON 包括预热与计时请求、输入摘要、输出 token、逐个 token 的返回时间、Worker 报告和各卡显存分配记录。
 - `summary.json` 在所选轮次全部通过检查后生成。检查项包括各方法的输入摘要是否一致、是否命中口令、同一方法对重复输入的输出是否一致，以及每次请求是否依次返回 128 个 token、时间戳是否严格递增。若命令返回非零状态，可查看本次输出目录中的日志。
 
-下表列出 `summary.json` 中的主要指标。每轮的时间指标均取 5 次计时请求的中位数。模型加载、分词、预热和显存快照采集不计入耗时。
+下表列出 `summary.json` 中的主要指标。每轮的时间指标均取 5 次计时请求的中位数。[计时范围](../DCU_DELIVERY_SUMMARY.md#32k-端到端耗时)
 
 | 字段 | 含义 |
 | --- | --- |
-| `median_e2e_s` | 从向 vLLM 提交已分词的输入到收到最后一个 token 的耗时（秒），包括调度、预填充、KV 缓存处理和解码 |
+| `median_e2e_s` | 每条请求从提交输入到收到最后一个 token 的耗时（秒） |
 | `median_ttft_s` | 从提交输入到收到首个 token 的耗时（秒） |
 | `median_tpot_s` | 对每条请求，将首末 token 的返回时间差除以 127，再取中位数（秒） |
 | `active_kv_bytes_per_rank` | 每卡有效 KV 占用（字节）。最后一个生成 token 尚未作为下一步输入，因此共写入 32,767 个 token |

@@ -51,11 +51,17 @@ def _reduce_partials(PARTIAL, OUTPUT, PARTITIONS: tl.constexpr, D: tl.constexpr,
     pointer = PARTIAL + (head * PARTITIONS + partition) * (D + 2)
     # 归约将分区数补齐到二的幂。例如 511 个有效分区时，补齐槽对 softmax 权重贡献为零。
     m = tl.load(pointer + D, mask=partition < PARTITIONS, other=float("-inf"))
-    normalizer = tl.load(pointer + D + 1, mask=partition < PARTITIONS, other=0.0)
-    weights = tl.exp(m - tl.max(m, axis=0))
+    # An empty partition can carry NaNs in its accumulator and normalizer.
+    # Ignore both fields. An entirely empty head returns a zero vector.
+    live = m != float("-inf")
+    maximum = tl.max(m, axis=0)
+    empty = maximum == float("-inf")
+    normalizer = tl.load(pointer + D + 1, mask=live, other=0.0)
+    weights = tl.exp(m - tl.where(empty, 0.0, maximum))
     values = tl.load(pointer[:, None] + channel[None, :],
-                     mask=(partition[:, None] < PARTITIONS) & (channel[None, :] < D), other=0.0)
-    result = tl.sum(values * weights[:, None], axis=0) / tl.sum(normalizer * weights, axis=0)
+                     mask=live[:, None] & (channel[None, :] < D), other=0.0)
+    denominator = tl.sum(normalizer * weights, axis=0)
+    result = tl.sum(values * weights[:, None], axis=0) / tl.where(empty, 1.0, denominator)
     tl.store(OUTPUT + head * D + channel, result, mask=channel < D)
 
 

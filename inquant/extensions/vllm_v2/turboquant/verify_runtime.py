@@ -1,5 +1,4 @@
-"""Verify the DCU stack and prepare a private directory of operators for one run."""
-from contextlib import contextmanager
+"""Verify the checkout, installed InQuant modules and DCU runtime used for 32K tests."""
 import argparse
 import hashlib
 import importlib.metadata
@@ -7,7 +6,6 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-import tempfile
 
 
 HERE = Path(__file__).resolve().parent
@@ -15,14 +13,6 @@ EXTENSION = HERE.parent
 SOURCES = {
     "inquant": EXTENSION.parents[1] / "src" / "inquant",
     "inquant_vllm_v2": EXTENSION / "src" / "inquant_vllm_v2",
-}
-OPERATORS = {
-    "inquant/paged_kv/_trial_fused_key_codec.py",
-    "inquant/paged_kv/_trial_k_reconstruction.py",
-    "inquant/paged_kv/kernels.py",
-    "inquant/paged_kv/packing.py",
-    "inquant/paged_kv/layout.py",
-    "inquant_vllm_v2/paged_attention.py",
 }
 
 
@@ -38,7 +28,7 @@ def check_file(path, expected):
 def source_bytes(path, digest):
     raw = path.read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError(f"Source file differs from the benchmark manifest: {path}")
+        raise ValueError(f"Source file differs from runtime.json: {path}")
     return raw
 
 
@@ -47,7 +37,7 @@ def verify_source(config, installed=False):
         source_bytes(EXTENSION / "scripts" / name, expected)
     for name, expected in config["modules_sha256"].items():
         package, relative = name.split("/", 1)
-        path = HERE / "ops" / Path(name).name if name in OPERATORS else SOURCES[package] / relative
+        path = SOURCES[package] / relative
         source_bytes(path, expected)
     if installed:
         entries = list(importlib.metadata.entry_points(group="vllm.general_plugins", name="inquant_v2"))
@@ -59,23 +49,9 @@ def verify_source(config, installed=False):
                 raise ImportError(f"Missing {package}")
             for name, expected in config["modules_sha256"].items():
                 top, relative = name.split("/", 1)
-                if top == package and name not in OPERATORS:
+                if top == package:
                     source_bytes(Path(spec.origin).parent / relative, expected)
     print("InQuant_DCU benchmark sources verified")
-
-
-@contextmanager
-def operators(config):
-    """Combine shared modules with the measured Triton operators for the IQ child only."""
-    with tempfile.TemporaryDirectory(prefix="inquant-ops-") as tmp:
-        root = Path(tmp).resolve()
-        for name, expected in config["modules_sha256"].items():
-            top, relative = name.split("/", 1)
-            source = HERE / "ops" / Path(name).name if name in OPERATORS else SOURCES[top] / relative
-            target = root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source_bytes(source, expected))
-        yield root
 
 
 def verify_dcu(config):
@@ -107,7 +83,7 @@ def verify_dcu(config):
 def main():
     cfg = json.loads((HERE / "runtime.json").read_text(encoding="utf8"))
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--installed", action="store_true", help="check the installed vLLM plugin and shared modules")
+    cli.add_argument("--installed", action="store_true", help="check the installed vLLM plugin and all InQuant modules")
     cli.add_argument("--dcu", action="store_true", help="also check installed package, DCU software and device")
     cli.add_argument("--model", choices=sorted(cfg["models"]))
     cli.add_argument("--weights", type=Path, help="local checkpoint directory")

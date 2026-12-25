@@ -89,7 +89,7 @@ def main():
                     raise RuntimeError("Dataset download size mismatch")
                 raw.write_bytes(response.content)
             if item.rfilename.endswith(".jsonl"):
-                with raw.open() as source:
+                with raw.open(encoding="utf-8") as source:
                     dataset.extend(json.loads(line) for line in source if line.strip())
             else:
                 dataset.extend(pq.read_table(raw).to_pylist())
@@ -104,7 +104,7 @@ def main():
         dataset_hash = fingerprint(rows)
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x") as target:
+    with path.open("x", encoding="utf-8") as target:
         for row in rows:
             row["dataset_fingerprint"] = dataset_hash
             target.write(json.dumps(row, ensure_ascii=False) + "\n")

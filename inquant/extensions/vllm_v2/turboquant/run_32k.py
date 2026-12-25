@@ -93,7 +93,7 @@ def plan(model, rounds, weights, output):
             jobs.append(job)
     return {
         "model": model, "parameters": cfg._asdict(), "rounds": rounds,
-        "common_environment": ENV, "iq_environment": RUNTIME["inquant_environment"],
+        "common_environment": ENV,
         "manifest_sha256": RUNTIME["models"][model]["manifest_sha256"],
         "jobs": jobs,
     }
@@ -109,11 +109,6 @@ def environment(method=None, overlay=None):
             raise ValueError("Missing TQ dispatch directory")
         env["TQ_OVERLAY"] = str(overlay)
         paths.insert(0, str(overlay))
-    if method == "iq":
-        if overlay is None:
-            raise ValueError("Missing InQuant operator directory")
-        paths.insert(0, str(overlay))
-        env.update(RUNTIME["inquant_environment"])
     if env.get("PYTHONPATH"):
         paths.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(paths)
@@ -122,7 +117,6 @@ def environment(method=None, overlay=None):
 
 def execute(spec, weights, output):
     import turboquant
-    from verify_runtime import operators
     from benchmark_results import audit, summarize
 
     model = spec["model"]
@@ -132,7 +126,7 @@ def execute(spec, weights, output):
     subprocess.run([*python, str(HERE / "verify_runtime.py"), "--dcu",
                     "--model", model, "--weights", str(weights)], env=environment(), check=True)
     inputs, generations, rows = {}, {}, {}
-    with turboquant.overlay() as overlay, operators(RUNTIME) as iq_ops:
+    with turboquant.overlay() as overlay:
         for job in spec["jobs"]:
             block, method = job["round"], job["method"]
             tag = f"{block}-{method}"
@@ -140,7 +134,7 @@ def execute(spec, weights, output):
             print(f"Running {tag}  {log}", flush=True)
             cmd = [*python, str(HERE / "arm.py"), model, block, method, *job["args"]]
             with log.open("x", encoding="utf-8") as stream:
-                subprocess.run(cmd, env=environment(method, overlay if method != "iq" else iq_ops), check=True,
+                subprocess.run(cmd, env=environment(method, overlay), check=True,
                                stdout=stream, stderr=subprocess.STDOUT)
             result = json.loads((output / f"{tag}.json").read_text(encoding="utf-8"))
             row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations)

@@ -96,6 +96,17 @@ def probe(block, tiles, checks, *, value_group_size=64):
             )
             compare_decode(actual, expected, row)
 
+    # The very first token is present in both buffers but participates only once.
+    with record(checks, "fused_append_first_token", block=block) as row:
+        first = torch.zeros_like(dense)
+        key, value = (x[:, 0].unsqueeze(0) for x in dense)
+        actual = paged_decode(query, pool, ids, first, 0, 1, 1, layout, workspace, scale,
+                              append=(key, value))
+        expected_first = value.repeat_interleave(query.shape[1] // layout.heads, dim=1)
+        compare_decode(actual, expected_first.float().cpu(), row)
+        for slot in (0, sink):
+            torch.testing.assert_close(first[:, :, slot], dense[:, :, 0], atol=0, rtol=0)
+
     # Reserve more sink slots than are live to cover the dense tail offset.
     wider_sink = query.new_zeros((2, layout.heads, block + 8, layout.dim))
     wider_sink[:, :, :sink] = dense[:, :, :sink]
@@ -104,6 +115,18 @@ def probe(block, tiles, checks, *, value_group_size=64):
         actual = paged_decode(query, pool, ids, wider_sink, len(ids), tail, sink, layout, workspace, scale,
                               input_precision="ieee")
         compare_decode(actual, expected, row)
+
+    # A 16-slot sink can mask either the first compressed tile (all live)
+    # or the first dense tile (no live sink tokens). Later tiles are valid.
+    wide = query.new_zeros((2, layout.heads, block + 16, layout.dim))
+    wide[0, :, :16], wide[1, :, :16] = keys[0, :, :16], values[0, :, :16]
+    wide[:, :, 16:16 + tail] = dense[:, :, sink:sink + tail]
+    for live in (0, 16):
+        with record(checks, "fused_decode_masked_tile", block=block, sink_tokens=live, tile=16) as row:
+            expected = decode_oracle(query, reference, wide, layout, tail, live, scale)
+            actual = paged_decode(query, pool, ids, wide, len(ids), tail, live, layout, workspace,
+                                  scale, tile=16)
+            compare_decode(actual, expected, row)
 
 
 def probe_long_decode(tiles, checks, *, value_group_size=64):
@@ -149,6 +172,18 @@ def probe_long_decode(tiles, checks, *, value_group_size=64):
                     input_precision="ieee", tile=tile,
                 )
                 compare_decode(actual, expected, row)
+
+            # Exercise fused append immediately before and after a page boundary.
+            with record(checks, "fused_append_long", block=layout.block_size, tile=tile,
+                        sealed_pages=num_pages, tail_tokens=tail) as row:
+                slot = sink + tail - 1
+                candidate = dense.clone()
+                candidate[:, :, slot].zero_()
+                append = tuple(x[:, slot].unsqueeze(0) for x in dense)
+                actual = paged_decode(query, pool, ids, candidate, num_pages, tail, sink,
+                                      layout, workspace, scale, tile=tile, append=append)
+                compare_decode(actual, expected, row)
+                torch.testing.assert_close(candidate, dense, atol=0, rtol=0)
 
 
 def main():

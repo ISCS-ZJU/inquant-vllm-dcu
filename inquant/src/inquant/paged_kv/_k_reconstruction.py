@@ -1,3 +1,4 @@
+"""Reconstruct a packed key candidate for page-wise error comparison."""
 import torch
 import triton
 import triton.language as tl
@@ -28,10 +29,10 @@ def reconstruct(PAYLOAD, SCALE, SOURCE, DONOR, PAD, OUT, TOKENS: tl.constexpr, P
     index = (head * TOKENS + tokens[:, None]) * 128 + channels[None, :]
     tl.store(OUT + index, values.to(tl.bfloat16), tokens[:, None] < TOKENS)
 
-def candidate(packed):
+def reconstruct_keys(packed):
     pages, heads, tokens, dim = packed.shape
     if dim != 128 or packed.padding.shape[-1] not in (8, 16):
-        raise ValueError("The experiment requires 128 channels with 8 or 16 donor slots")
+        raise ValueError("Expected 128 channels with 8 or 16 donor slots")
     result = torch.empty(packed.shape, dtype=torch.bfloat16, device=packed.payload.device)
     reconstruct[(pages * heads, triton.cdiv(tokens, 16))](
         packed.payload, packed.scales, packed.salient_channels, packed.donor_channels, packed.padding,

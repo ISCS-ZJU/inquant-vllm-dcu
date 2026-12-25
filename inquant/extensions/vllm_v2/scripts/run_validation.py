@@ -445,6 +445,8 @@ def configure_runtime(selection):
     os.environ["INQUANT_V2_DIRECT_WRITE"] = "1" if selection.direct_write else "0"
     if selection.seal_batch_pages is not None:
         os.environ["INQUANT_V2_SEAL_BATCH_PAGES"] = str(selection.seal_batch_pages)
+    else:
+        os.environ.pop("INQUANT_V2_SEAL_BATCH_PAGES", None)
     os.environ["INQUANT_V2_TILE"] = str(selection.tile)
 
 

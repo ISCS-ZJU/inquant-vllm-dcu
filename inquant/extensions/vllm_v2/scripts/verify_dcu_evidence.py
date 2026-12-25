@@ -14,11 +14,14 @@ from zipfile import ZipFile
 
 PROJECT = Path(__file__).resolve().parents[3]
 DEFAULT_ROOT = PROJECT / "outputs/vllm_v2/dcu-discovery"
+RELEASE_RECORD = Path(__file__).resolve().parents[1] / "evidence/release.json"
 RELEASE = "p5-delivery-2026-12-07"
 FOLLOW_ON = "p3-follow-on-2026-12-04"
 SNAPKV = "p3-snapkv-2026-12-06"
 STAGE = "stage-evidence-2026-12-07"
 P6 = "p6-qwen25-72b-2026-12-07"
+P6_CELLS = {"gsm8k": "gsm8k", "math500": "math500", "ruler_32k": "ruler", "input_32k": "capacity",
+            "kvpress_space": "snapkv"}
 SIZES = {"gsm8k": 1319, "math500": 500}
 CORE_MODELS = {"Qwen2.5-7B-Instruct", "Qwen2.5-32B-Instruct", "Qwen3-32B"}
 MODEL_NAMES = CORE_MODELS | {"Qwen3-8B", "Qwen3-14B"}
@@ -217,6 +220,7 @@ def verify_remote(root, numeric):
 
 def check_72b_case(path, stage, release, weights_signature):
     report = load(path)
+    require(report.get("archive_path"), f"Missing 72B archive path for {stage}")
     candidate = load(path.parent / "candidate.json")
     bundle = path.parent / "bundle.zip"
     require(report["model"] == candidate["model"] == "Qwen2.5-72B-Instruct"
@@ -296,17 +300,25 @@ def verify_72b_quality(report):
     return {"passed": passed, "loss_pp": 100 * (native - fused), "scores": scores}
 
 
+def released_72b_summaries(root):
+    # Trial runs may share a stage name with the measured run.
+    inputs = load(RELEASE_RECORD)["inputs"]
+    paths = {}
+    for stage in ("recheck", "capacity", "e2e", "snapkv", "gsm8k", "math500", "ruler"):
+        pattern = rf"{P6}/q25-72b-{stage}-c[1-8]{{4}}/summary\.json"
+        names = [name for name in inputs if re.fullmatch(pattern, name)]
+        require(len(names) == 1, f"Expected one released 72B report for {stage}")
+        name, = names
+        path = root / name
+        require(path.is_file(), f"Missing 72B report for {stage}")
+        require(digest(path) == inputs[name], f"Changed 72B report for {stage}")
+        paths[stage] = path
+    return paths
+
+
 def verify_72b_addendum(root, release, weights_signature):
     results = {}
-    for stage in ("recheck", "capacity", "e2e", "snapkv", "gsm8k", "math500", "ruler"):
-        summaries = sorted((root / P6).glob(f"q25-72b-{stage}-c[1-8][1-8][1-8][1-8]/summary.json"))
-        if not summaries:
-            continue
-        require(len(summaries) == 1, f"Multiple completed 72B reports for {stage}")
-        path, = summaries
-        if stage == "capacity" and "archive_path" not in load(path):
-            # The earlier minimal capacity receipt carries no per-request ledger to recompute.
-            continue
+    for stage, path in released_72b_summaries(root).items():
         report = check_72b_case(path, stage, release, weights_signature)
         result = {"summary": path.relative_to(root).as_posix(), "archive_sha256": report["archive_sha256"],
                   "archive_path": report["archive_path"], "archive_bytes": report["archive_bytes"],
@@ -375,12 +387,10 @@ def verify_smoke(root, numeric, release):
     require(len(differences) == 2 and sum(row["differing_output_tokens"] == 0 for row in differences)
             == smoke["matching_token_sequences"], "72B token agreement count differs")
     additional = verify_72b_addendum(root, release, weights["weights_manifest_sha256"])
-    stage_cells = {"gsm8k": "gsm8k", "math500": "math500", "ruler_32k": "ruler", "input_32k": "capacity",
-                   "kvpress_space": "snapkv"}
-    acceptance = {cell: additional.get(stage, {}).get("passed") for cell, stage in stage_cells.items()}
+    acceptance = {cell: additional[stage]["passed"] for cell, stage in P6_CELLS.items()}
     return {"verified_weights": 37, "requests": 12, "smoke_summary": smoke_path.relative_to(root).as_posix(),
             "matching_token_sequences": smoke["matching_token_sequences"], "output_token_differences": differences,
-            "capacity_summary_present": any(model.glob("q25-72b-capacity-c*/summary.json")),
+            "capacity_summary_present": "capacity" in additional,
             "additional_results": additional, "acceptance": acceptance}
 
 
@@ -462,7 +472,14 @@ def main():
     if not root.is_dir():
         parser.error(f"Experiment archive not found at {root}. Supply --root for the full archive, "
                      "or run recompute_delivery.py for the numeric evidence shipped with the repository.")
-    report = verify(root)
+    try:
+        report = verify(root)
+        acceptance = report["qwen25_72b"]["acceptance"]
+        require(isinstance(acceptance, dict) and acceptance.keys() == P6_CELLS.keys()
+                and all(isinstance(value, bool) for value in acceptance.values()),
+                "Incomplete or invalid 72B acceptance results")
+    except (ValueError, KeyError, OSError) as error:
+        parser.exit(1, f"Evidence verification failed: {error}\n")
     if args.write_inventory:
         report["inventory"] = snapshot(root, args.write_inventory)
     if args.check_inventory:
@@ -471,6 +488,9 @@ def main():
     if args.write_report:
         args.write_report.write_bytes(data)
     print(data.decode(), end="")
+    failed = [name for name, passed in acceptance.items() if not passed]
+    if failed:
+        parser.exit(1, f"72B acceptance failed: {', '.join(failed)}\n")
 
 
 if __name__ == "__main__":

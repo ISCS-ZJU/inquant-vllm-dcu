@@ -67,5 +67,5 @@ def fingerprint(value) -> str:
 
 
 def read_jsonl(path: str | Path) -> list[dict]:
-    with open(path) as source:
+    with open(path, encoding="utf-8") as source:
         return [json.loads(line) for line in source if line.strip()]

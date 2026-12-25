@@ -20,8 +20,20 @@ jobs:
       - name: Install CPU PyTorch and test dependencies
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
-          python -m pip install -e 'inquant[test]' -e inquant/extensions/vllm_v2
+          python -m pip install -e 'inquant[test,triton-check]' -e inquant/extensions/vllm_v2
       - name: Run tests
-        run: python -m pytest inquant/tests inquant/extensions/vllm_v2/tests -q
+        run: |
+          python -m pytest -q inquant/tests inquant/extensions/vllm_v2/tests \
+            inquant/extensions/vllm_v2/turboquant/test_protocol.py
+      - name: Compile Triton kernels to GPU IR offline (no device execution)
+        run: python -B inquant/scripts/check_triton_frontend.py
+      - name: Exercise the decode reduction with the Triton CPU interpreter
+        env:
+          TRITON_INTERPRET: '1'
+        run: python -m pytest -q inquant/tests/test_triton_reduce.py
       - name: Recompute release metrics
-        run: python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py > "$RUNNER_TEMP/dcu-delivery.json"
+        run: |
+          python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py > "$RUNNER_TEMP/dcu-delivery.json"
+          python -B inquant/extensions/vllm_v2/turboquant/verify_runtime.py --installed
+          python -B inquant/extensions/vllm_v2/turboquant/evidence/verify.py
+          python -B inquant/extensions/vllm_v2/turboquant/evidence/verify_quality.py --check-tables
