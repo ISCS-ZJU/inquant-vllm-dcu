@@ -59,20 +59,22 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py \
 
 ## 实验结果
 
-GSM8K、MATH-500 和 32K RULER 三列均按 **BF16 / InQuant_DCU / TurboQuant 4-bit NC** 的顺序列出。
+精度三列按 **BF16 / InQuant_DCU / TurboQuant 4-bit NC** 的顺序列出。KV 节省列依次给出 InQuant_DCU 相对 **BF16 / SnapKV / TurboQuant 4-bit NC** 节省的空间比例。
 
-| 模型 | GSM8K | MATH-500 | 32K RULER | KV 节省（对 SnapKV） | 端到端耗时变化（对 TurboQuant 4-bit NC） |
+| 模型 | GSM8K | MATH-500 | 32K RULER | 32K KV 节省 | 端到端耗时变化（对 TurboQuant 4-bit NC） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen2.5-7B | 91.89% / 91.36% / 90.83% | 76.60% / 76.80% / 75.00% | 96.60% / 94.92% / 96.24% | 54.15% | −24.64% |
-| Qwen2.5-32B | 95.83% / 95.07% / 95.60% | 81.80% / 81.20% / 82.40% | 99.58% / 99.56% / 99.56% | 54.15% | −18.74% |
-| Qwen2.5-72B | 95.38% / 95.07% / 95.30% | 84.60% / 83.80% / 82.60% | 100.00% / 100.00% / 100.00% | 54.15% | −18.99% |
-| Qwen3-8B | 91.96% / 90.22% / 91.66% | 81.20% / 80.80% / 78.40% | 99.58% / 99.34% / 99.36% | 54.15% | −29.12% |
-| Qwen3-14B | 93.78% / 93.40% / 92.95% | 84.60% / 82.80% / 82.40% | 100.00% / 100.00% / 100.00% | 51.05% | −19.40% |
-| Qwen3-32B | 93.40% / 93.86% / 93.18% | 85.20% / 84.80% / 86.20% | 99.96% / 99.96% / 99.94% | 54.15% | −27.72% |
+| Qwen2.5-7B | 91.89% / 91.36% / 90.83% | 76.60% / 76.80% / 75.00% | 96.60% / 94.92% / 96.24% | 76.99% / 54.15% / 37.33% | −24.64% |
+| Qwen2.5-32B | 95.83% / 95.07% / 95.60% | 81.80% / 81.20% / 82.40% | 99.58% / 99.56% / 99.56% | 76.99% / 54.15% / 25.25% | −18.74% |
+| Qwen2.5-72B | 95.38% / 95.07% / 95.30% | 84.60% / 83.80% / 82.60% | 100.00% / 100.00% / 100.00% | 76.99% / 54.15% / 22.94% | −18.99% |
+| Qwen3-8B | 91.96% / 90.22% / 91.66% | 81.20% / 80.80% / 78.40% | 99.58% / 99.34% / 99.36% | 76.99% / 54.15% / 33.06% | −29.12% |
+| Qwen3-14B | 93.78% / 93.40% / 92.95% | 84.60% / 82.80% / 82.40% | 100.00% / 100.00% / 100.00% | 75.43% / 51.05% / 26.77% | −19.40% |
+| Qwen3-32B | 93.40% / 93.86% / 93.18% | 85.20% / 84.80% / 86.20% | 99.96% / 99.96% / 99.94% | 76.99% / 54.15% / 25.25% | −27.72% |
 
-- **GSM8K 和 MATH-500** 报告正确率。**32K RULER** 仅包含多键检索（NIAH，`niah_multikey_1`）和变量追踪（VT，`vt`）。每题按找回的参考答案比例计分，两个任务的平均分各占 50%。
-- **[TurboQuant](https://arxiv.org/abs/2504.19874)** 是一种在线向量量化方法。本实验使用 vLLM 的 [`turboquant_4bit_nc`](https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/quantization/turboquant/config/) 压缩 KV 缓存。首尾各两层保留 BF16，其余层的 K 和 V 均量化为 4 位，并对 K 启用范数校正（NC）。3-bit NC 的精度与端到端耗时对比、NIAH 和 VT 的分项成绩见[实验明细](inquant/extensions/vllm_v2/turboquant/evidence/README.md)。
-- **KV 节省**以 [SnapKV](https://arxiv.org/abs/2404.14469) 为基准。SnapKV 根据输入末尾观察窗口的注意力保留 50% 的 prefill token。两种方法在同一海光环境下使用相同的 32K 请求和输出长度，生成结束时汇总各卡的有效 KV 字节。SnapKV（Transformers 4.53.3、KVPress 0.2.0）统计实际保留的 K/V 张量，InQuant_DCU（vLLM）统计压缩 K/V、页元数据和 BF16 保留部分。[实测脚本](inquant/scripts/run_eval.py)
+- **GSM8K** 共 1,319 题，**MATH-500** 共 500 题，均报告正确率。以 Qwen2.5-7B 的 BF16 结果为例，GSM8K 的 91.89% 对应答对 1,212 题，MATH-500 的 76.60% 对应答对 383 题。
+- **32K RULER** 仅包含多键检索（NIAH，`niah_multikey_1`）和变量追踪（VT，`vt`）。每题按找回的参考答案比例计分，两个任务的平均分各占 50%。
+- **[TurboQuant](https://arxiv.org/abs/2504.19874)** 是一种在线向量量化方法。本实验使用 vLLM 的 [`turboquant_4bit_nc`](https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/quantization/turboquant/config/) 压缩 KV 缓存。首尾各两层保留 BF16，其余层的 K 和 V 均量化为 4 位，并对 K 启用范数校正（NC）。3-bit NC 的精度、KV 占用、端到端耗时及 NIAH 和 VT 分项成绩见[实验明细](inquant/extensions/vllm_v2/turboquant/evidence/README.md)。
+- **32K KV 节省**按 `(1 − InQuant_DCU 有效 KV 字节数 / 对照方法有效 KV 字节数) × 100%` 计算。生成结束时汇总各卡的有效 KV 字节，不计空闲缓存池和模型权重。InQuant_DCU 计入压缩 K/V、页元数据和保留的 BF16 K/V。[各方法的 KV 占用与计算示例](inquant/extensions/vllm_v2/turboquant/evidence/README.md#32k-kv-占用)
+- **[SnapKV](https://arxiv.org/abs/2404.14469)** 根据输入末尾观察窗口的注意力保留 50% 的 prefill token，按实际保留的 K/V 张量统计字节。SnapKV（Transformers 4.53.3、KVPress 0.2.0）与 InQuant_DCU（vLLM）在同一海光环境下使用相同的 32K 请求和输出长度。[实测脚本](inquant/scripts/run_eval.py)
 - **32K 端到端耗时**从向 vLLM 提交 32,640 个输入 token 算起，到收到第 128 个生成 token 为止，包括调度、prefill、KV 缓存处理和 decode。同一模型使用相同的 BF16 权重、卡组和每卡 KV 池预算。各方法选参后固定配置，每轮预热 2 次、计时 5 次，取中位数。表中列出 InQuant_DCU 相对 TurboQuant 4-bit NC 的四轮平均耗时变化，负值表示 InQuant_DCU 更快。六款模型等权平均，耗时降低 **23.10%**。[逐轮耗时与计算方法](inquant/extensions/vllm_v2/turboquant/evidence/README.md#端到端耗时变化)
 
 ## 复现评测与复算数据
