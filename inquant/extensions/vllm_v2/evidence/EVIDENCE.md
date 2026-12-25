@@ -1,34 +1,30 @@
 # DCU 实验数据与复算
 
-| 文件 | 内容 |
-| --- | --- |
-| [measurements.json](measurements.json) | 六款模型在 GSM8K、MATH-500 和 RULER 上的逐题得分、逐请求端到端耗时与长度、SnapKV 与 InQuant_DCU 的活动 KV 字节，以及容量和候选诊断记录 |
-| [release.json](release.json) | 原始实验包、冻结源码、运行环境和评测 wheel 的 SHA-256 |
-| [运行环境锁](../runtime-lock.json) | 实测海光环境及插件提交 |
+[实验设置与指标](../DCU_DELIVERY_SUMMARY.md) · [TurboQuant 实验明细](../turboquant/evidence/README.md) · [六款模型结果总表](../../../../README.md#实验结果)
 
-在仓库根目录用 Python 3.10 或更高版本复算，脚本只使用标准库。
+## 复算配对结果
+
+在仓库根目录运行以下命令。复算使用 Python 3.10 或更高版本的标准库，无需 DCU 和模型权重。
 
 ```bash
 python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
 ```
 
-`math` 中的 0/1 字符串按冻结题序配对。`ruler` 每行先 BF16、后 InQuant_DCU，两个任务等权。`e2e` 的正式请求依次记录输入长度、输出长度、命中和端到端秒数，预热记录数量。`snapkv` 每行是输入长度、输出长度、SnapKV 活动 KV 字节和 InQuant_DCU 活动 KV 字节。`parity_diagnostics` 记录候选与同批 BF16 的中位耗时和归档指纹。补测记录还附有 `followup`，包含三路按相同题序配对的计时（字段顺序同 `e2e`）、逐题输出是否一致、设备配置及输入包指纹。
+[measurements.json](measurements.json) 中的 `models` 按模型名称组织。数据中的 `fused` 表示 InQuant_DCU。
 
-归档的 `fused` 模式和 `fused128`、`fused512` 两种封页批次均对应 InQuant_DCU，这些字段名用于重放已发布的记录。
+| 字段 | 记录内容与算法 |
+| --- | --- |
+| `math` | `bf16` 和 `fused` 按相同题序记录 0 或 1。正确率为 1 的个数除以题数 |
+| `ruler` | 每行按 BF16 / InQuant_DCU 排列。分别计算 `niah_multikey_1` 和 `vt` 的逐题平均分，再对两项等权平均 |
+| `e2e.arms` | 每条计时记录依次为输入 token 数、输出 token 数、口令是否命中和端到端耗时（秒）。`warmups` 单独记录预热次数 |
+| `snapkv.requests` | 每行依次为输入 token 数、输出 token 数、SnapKV 有效 KV 字节数和 InQuant_DCU 有效 KV 字节数。每款模型两次配对的字节数一致 |
+| `capacity`、`short_recheck` | Qwen2.5-72B 的缓存容量和短请求检查结果 |
 
-[六款模型实验结果](../DCU_DELIVERY_SUMMARY.md)可直接从上述数值复算。完整日志、冻结源码包、原始实验包和模型权重由原实验环境归档。已取得原始归档时，可通过以下命令核对源码、wheel、逐项结果和原件指纹。
+文件顶层的 `parity_diagnostics` 记录参数对照结果。[LongBench 逐题得分](longbench.json)与 [TurboQuant 四轮对照数据](../turboquant/evidence/measurements.csv)分别存放在独立文件中。
 
-```bash
-python -B inquant/extensions/vllm_v2/scripts/verify_dcu_evidence.py --root /path/to/dcu-discovery
-```
+## 与 BF16 的两轮计时
 
-归档的 `source.zip`、运行环境文件和两个 wheel 使用 [release.json](release.json) 中的历史指纹。用 Python 3.12.14、setuptools 78.1.0 和 `SOURCE_DATE_EPOCH=1796256000` 从归档源码重建，可核对两个 wheel 的 SHA-256。当前源码以本仓库版本为准。
-
-本项目生成的实验数值和复算代码适用[项目 MIT 许可证](../../../../LICENSE)。上游数据、模型和外部实现见[第三方声明](../../../../THIRD_PARTY_NOTICES.md)。
-
-## 交付配置的端到端计时
-
-每条请求使用 32,640 个输入 token 和 128 个输出 token。每轮的 BF16 和 InQuant_DCU 各预热两条请求，再计时五条，第二轮交换两路运行顺序。每列以当轮 BF16 的中位耗时为基线，正值表示 InQuant_DCU 的交付配置用时更长。
+每次请求输入 32,640 个 token，生成 128 个 token。每轮每种方法预热 2 次、计时 5 次，第二轮交换运行顺序。按 `(InQuant_DCU 中位耗时 / 同轮 BF16 中位耗时 − 1) × 100%` 计算，正值表示 InQuant_DCU 用时更长，负值表示更快。下表使用 `e2e.arms` 中的两轮记录，与首页的 [TurboQuant 四轮对照](../turboquant/evidence/README.md#端到端耗时变化)分别统计。
 
 | 模型 | 第一轮耗时变化 | 第二轮耗时变化 |
 | --- | ---: | ---: |
@@ -39,28 +35,41 @@ python -B inquant/extensions/vllm_v2/scripts/verify_dcu_evidence.py --root /path
 | Qwen3-14B | +8.09% | +8.76% |
 | Qwen3-32B | +8.05% | +3.60% |
 
-## 同批 BF16 候选补测
+## 参数对照
 
-2026-12-09 在同一海光节点的独立卡组补测三款模型。每款依次跑 BF16、128 页封页批次的 InQuant_DCU 交付配置、512 页封页批次的 InQuant_DCU 候选。三路固定 32,640 个输入 token、128 个输出 token 和同一 KV 池预算，各预热 2 条，再计时 5 条。8B 与 14B 的计时部分重叠，72B 在两款模型完成后进入 BF16 计时阶段。
+每款模型的 `parity_diagnostics` 条目用 `trial` 标识参数组合，`median_seconds` 给出同一批次内 BF16 和 InQuant_DCU 的耗时中位数。表中耗时单位为秒。相对变化由未舍入的中位数计算，基准为该行的 BF16。
 
-| 模型 | 卡位与并行度 | BF16 中位耗时 | 128 页中位耗时 | 512 页中位耗时 | 512 页相对 BF16 | 512 页相对 128 页 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen2.5-72B | 1、2、5、6（TP4） | 19.085 秒 | 20.505 秒 | 19.060 秒 | −0.13% | −7.05% |
-| Qwen3-8B | 3（TP1） | 7.741 秒 | 8.593 秒 | 8.242 秒 | +6.48% | −4.08% |
-| Qwen3-14B | 7、8（TP2） | 8.670 秒 | 9.401 秒 | 8.772 秒 | +1.18% | −6.69% |
+| 模型 | 参数标识 | BF16 | InQuant_DCU | 相对 BF16 的耗时变化 |
+| --- | --- | ---: | ---: | ---: |
+| Qwen2.5-7B | `tailk512` | 5.997 | 5.956 | −0.68% |
+| Qwen2.5-32B | `fusedk512` | 14.516 | 14.708 | +1.33% |
+| Qwen2.5-72B | `fused512` | 19.085 | 19.060 | −0.13% |
+| Qwen3-8B | `fused512` | 7.741 | 8.242 | +6.48% |
+| Qwen3-14B | `fused512` | 8.670 | 8.772 | +1.18% |
+| Qwen3-32B | `fusedk512` | 15.331 | 15.225 | −0.69% |
 
-三款模型的各路都命中 5/5 道检索题，128 页和 512 页两路的输出逐 token 一致均为 5/5。InQuant_DCU 的两种配置各自与 BF16 比较时，8B 和 14B 均为 5/5，72B 均为 0/5。72B 的 512 页配置与同批 BF16 的中位耗时相差约 24 毫秒。
+### 每批封存页数对耗时的影响
 
-三份归档的退出码均为 0。日志中的 `TypeError` 出现在 vLLM 清理完成后的 `AsyncLLM.__del__`，已核对各路逐请求记录齐全。
+以下三款模型还提供 `followup` 逐请求记录。每款模型依次运行 BF16、每批封存 128 页的 InQuant_DCU（`fused128`）和每批封存 512 页的 InQuant_DCU（`fused512`）。三组使用相同的 32K 请求和每卡 KV 池预算，各预热 2 次、计时 5 次。TP 为张量并行度，耗时为 5 次计时的中位数，单位为秒。
+
+| 模型 | TP | BF16 | 128 页 | 512 页 | 512 页相对 BF16 | 512 页相对 128 页 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-72B | 4 | 19.085 | 20.505 | 19.060 | −0.13% | −7.05% |
+| Qwen3-8B | 1 | 7.741 | 8.593 | 8.242 | +6.48% | −4.08% |
+| Qwen3-14B | 2 | 8.670 | 9.401 | 8.772 | +1.18% | −6.69% |
+
+三款模型的每种方法都在 5 次计时请求中命中了目标口令。命中口令只要求输出包含正确答案。`output_matches` 另行比较完整的 token 序列。两种封页设置在全部 15 对请求上的输出逐 token 一致。与 BF16 比较时，两种设置在 Qwen3-8B 和 Qwen3-14B 上均为 5 次全部一致，在 Qwen2.5-72B 上均为 5 次全部不同。
 
 ## LongBench
 
-以下为海光 TP2 的实测配对。每种路径都测试 16 道 Qasper 和 16 道 MuSiQue。F1 为 32 道题的均值，事实全中是满足全部人工判定要点的题数。
+三个模型均使用两张海光 DCU（TP = 2）。每款模型测试 16 道 Qasper 和 16 道 MuSiQue 题目。每格依次列出 **BF16 / InQuant_DCU** 的结果。
 
-| 模型 | F1（BF16／InQuant_DCU） | 事实全中（BF16／InQuant_DCU） |
+| 模型 | 平均 F1（× 100） | 命中全部事实要点的题数（共 32 题） |
 | --- | ---: | ---: |
-| Qwen3-8B | 30.60／33.91 | 21／20 |
-| Qwen3-14B | 30.72／30.61 | 23／22 |
-| Qwen3-32B | 33.73／36.14 | 23／23 |
+| Qwen3-8B | 30.60 / 33.91 | 21 / 20 |
+| Qwen3-14B | 30.72 / 30.61 | 23 / 22 |
+| Qwen3-32B | 33.73 / 36.14 | 23 / 23 |
 
-Qwen3-14B 的 InQuant_DCU 使用 32 通道 V 组宽。数值记录保留各路径按题对齐的 F1 和事实命中、原始评分文件路径与 SHA-256。重放这些样本时，用原实验冻结的输入调用 `run`。[LongBench 数值记录](longbench.json) · [复跑脚本](../scripts/run_longqa.py)
+[longbench.json](longbench.json) 的 `requests` 按题目顺序记录数据集名、F1 和是否命中全部事实要点。对照组使用 `bf16`。InQuant_DCU 在 Qwen3-8B 和 Qwen3-32B 上使用 `fused`，在 Qwen3-14B 上使用 `g32_fused`（V 组宽为 32）。将 32 道题的 F1 均值乘以 100 得到第二列，统计 `all_facts_matched` 为真的题数得到第三列。
+
+项目生成的数值与复算代码采用 [MIT 许可证](../../../../LICENSE)。上游数据、模型和外部实现见[第三方声明](../../../../THIRD_PARTY_NOTICES.md)。

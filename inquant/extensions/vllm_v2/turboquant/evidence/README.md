@@ -1,10 +1,14 @@
 # TurboQuant 精度、KV 占用与端到端耗时对比
 
-在海光 BW gfx936 上，InQuant_DCU 的 32K 单请求端到端耗时相对 vLLM TurboQuant 4-bit NC（TQ4）平均降低 **23.10%**，相对 TurboQuant 3-bit NC（TQ3）平均降低 **24.49%**。两项对比使用同一批 InQuant_DCU 请求。
+在海光 BW gfx936 上，InQuant_DCU 的 32K 单请求端到端耗时相对 TurboQuant 4-bit NC（TQ4）平均降低 **23.10%**，相对 TurboQuant 3-bit NC（TQ3）平均降低 **24.49%**。两项比较使用同一组 InQuant_DCU 计时记录，六款模型等权平均。
+
+[结果总表](../../../../../README.md#实验结果) · [实验设置与指标](../../DCU_DELIVERY_SUMMARY.md) · [运行命令与模型参数](../README.md)
 
 ## 六款模型精度对比
 
-TQ4 和 TQ3 分别使用 vLLM 的 `turboquant_4bit_nc` 和 `turboquant_3bit_nc`，均启用范数校正。GSM8K 和 MATH-500 报告正确率。32K RULER 只测多键检索（NIAH，`niah_multikey_1`）和变量追踪（VT，`vt`），每题按命中参考答案的比例计分。最后一列为 NIAH 和 VT 两列的算术平均值。
+TQ4 和 TQ3 分别使用 vLLM 的 `turboquant_4bit_nc` 和 `turboquant_3bit_nc`。两种配置均在首尾各两层保留 BF16 KV。在其余层，TQ4 将 K 和 V 均量化为 4 位，TQ3 均量化为 3 位，两者都对 K 启用范数校正（NC）。
+
+GSM8K 和 MATH-500 分别报告 1,319 题和 500 题的正确率。32K RULER 仅评测多键检索（NIAH，`niah_multikey_1`）和变量追踪（VT，`vt`），各 500 题。每题按命中参考答案的比例计分，最后一列为两项任务的等权平均分。
 
 | 模型 | 方法 | GSM8K | MATH-500 | 32K NIAH | 32K VT | 32K RULER |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -33,6 +37,8 @@ TQ4 和 TQ3 分别使用 vLLM 的 `turboquant_4bit_nc` 和 `turboquant_3bit_nc`�
 | Qwen3-32B | TQ4 | 93.18% | 86.20% | 100.00% | 99.88% | 99.94% |
 | Qwen3-32B | TQ3 | 93.10% | 84.00% | 100.00% | 99.72% | 99.86% |
 
+BF16 和 InQuant_DCU 的[逐题得分](../../evidence/measurements.json)可用于复算精度。TQ4 和 TQ3 在本页提供各任务的汇总成绩。下方 CSV 记录 32K 合成口令检索的选参、计时和显存数据。
+
 ## 32K KV 占用
 
 下表按 MiB 列出单请求生成结束时各卡合计的有效 KV 占用。括号内为 InQuant_DCU 相对该列方法节省的比例，按 `(1 − InQuant_DCU 字节数 / 该方法字节数) × 100%` 计算。百分比使用未舍入的字节数，统计范围不含空闲缓存池、模型权重和临时工作区。
@@ -48,12 +54,12 @@ TQ4 和 TQ3 分别使用 vLLM 的 `turboquant_4bit_nc` 和 `turboquant_3bit_nc`�
 
 以 Qwen2.5-7B 为例，InQuant_DCU 占用 432,395,264 字节，TQ4 占用 689,941,952 字节。相对 TQ4，InQuant_DCU 节省 **37.33%**。
 
-- [vLLM 记录](measurements.csv)中，BF16、InQuant_DCU、TQ4 和 TQ3 的总字节数均为 `active_kv_bytes × tp`。四轮的有效 KV 占用一致。输入 32,640 个 token，生成 128 个 token，最后一个生成 token 尚未回填，因此实际缓存 32,767 个 token。
-- [SnapKV 配对记录](../../evidence/measurements.json)中的 `snapkv.requests` 每行依次记录输入长度、输出长度、SnapKV 和 InQuant_DCU 的有效 KV 总字节数。六款模型的 InQuant_DCU 字节数均与同模型的 vLLM 记录一致。
+- [vLLM 计时数据](measurements.csv)中，BF16、InQuant_DCU、TQ4 和 TQ3 的总字节数均为 `active_kv_bytes × tp`。同一模型、同一方法在四轮中的有效 KV 占用一致。输入 32,640 个 token，生成 128 个 token，最后一个生成 token 尚未写入缓存，因此共缓存 32,767 个 token。
+- [SnapKV 配对数据](../../evidence/measurements.json)中的 `snapkv.requests` 每行依次记录输入和输出的 token 数、SnapKV 与 InQuant_DCU 的有效 KV 总字节数。每款模型单独测试两条请求，InQuant_DCU 的字节数均与相应模型在四轮计时中的记录一致。
 
 ## 端到端耗时变化
 
-每轮分别取 InQuant_DCU 和对照组 5 次正式请求的耗时中位数。耗时变化按 `(InQuant_DCU 中位耗时 / 同轮对照组中位耗时 − 1) × 100%` 计算，负值表示 InQuant_DCU 更快。各模型先对四轮变化等权平均，再对六款模型等权平均，计算使用未舍入数据。
+每轮分别取 InQuant_DCU 和对照方法各 5 次计时请求的耗时中位数。耗时变化按 `(InQuant_DCU 中位耗时 / 同轮对照组中位耗时 − 1) × 100%` 计算，负值表示 InQuant_DCU 更快。各模型先对四轮变化等权平均，再对六款模型等权平均，计算使用未舍入数据。
 
 | 模型 | 对 TQ4（h1） | 对 TQ4（h2） | 对 TQ4（o1） | 对 TQ4（o2） | 对 TQ4 平均 | 对 TQ3 平均 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -65,14 +71,14 @@ TQ4 和 TQ3 分别使用 vLLM 的 `turboquant_4bit_nc` 和 `turboquant_3bit_nc`�
 | Qwen3-32B | −27.21% | −27.54% | −27.88% | −28.23% | −27.72% | −30.38% |
 | **六款模型等权平均** | | | | | **−23.10%** | **−24.49%** |
 
-以 Qwen2.5-7B 的 h1 为例，InQuant_DCU 的中位耗时为 5.961729 秒，TQ4 为 7.892992 秒，TQ3 为 8.259582 秒。相对两组的耗时变化分别为 −24.47% 和 −27.82%。
+以 Qwen2.5-7B 的 h1 为例，InQuant_DCU 的中位耗时为 5.961729 秒，TQ4 为 7.892992 秒，TQ3 为 8.259582 秒。InQuant_DCU 相对 TQ4 和 TQ3 的耗时变化分别为 −24.47% 和 −27.82%。
 
 ## 计时与参数
 
-- **请求**。在合成文本中检索口令，输入 32,640 个 token，固定生成 128 个 token。从向 vLLM 提交已分词输入起计时，到收到最后一个 token 为止，包括调度、prefill、KV 缓存处理和 decode。模型加载、分词和预热均在计时外。
-- **配置**。同模型使用相同的 BF16 权重、卡组、输入、每卡 KV 池预算和 vLLM Model Runner V2，采用 eager、单活动请求和 64-token 页。InQuant_DCU 采用 K4/V2 自适应借槽。TQ4 和 TQ3 均启用范数校正，首尾各两层保留 BF16。各方法实际使用的 KV 字节数不同。
-- **选参**。每款模型测试一组 BF16 配置。InQuant_DCU 测试四组解码 tile 和封页批量组合，TQ4 和 TQ3 各测试四种 KV 分区数。每组预热 2 次、计时 5 次。各方法选择中位耗时最短的有效配置，若相同则选登记在前的配置。选参数据不计入上表。
-- **轮次**。h1、h2 使用 5 个留出口令，o1、o2 交替使用 2 个选参时的口令。h1、o1 按 BF16、InQuant_DCU、TQ4、TQ3 顺序运行，h2、o2 按相反顺序运行。每轮每种方法独立预热 2 次，再计时 5 次。[运行说明](../README.md)列出各模型的参数和运行命令。
+- **计时范围**从向 vLLM 提交已分词的输入开始，到收到第 128 个生成 token 结束，包括调度、预填充、KV 缓存处理和解码。模型加载、分词和预热均在计时范围之外。
+- **运行条件**按模型固定。四种方法使用相同的 BF16 权重、卡组、输入、输出长度和每卡 KV 池预算。使用 vLLM Model Runner V2 和 eager 模式，每页 64 个 token，每次只处理一个请求。
+- **参数选择**按模型独立进行。BF16 使用一组配置，InQuant_DCU 测试四组解码 tile 和每批封存页数的组合，TQ4 和 TQ3 各测试四种 KV 分区数。每组预热 2 次、计时 5 次。各方法选取中位耗时最短的有效配置，若相同则选排列在前的配置。选参耗时不计入上表。
+- **四轮计时**使用两组口令。h1、h2 使用 5 个未参与选参的口令，o1、o2 交替使用选参时的 2 个口令。h1、o1 按 BF16、InQuant_DCU、TQ4、TQ3 的顺序运行，h2、o2 按相反顺序运行。每轮每种方法独立预热 2 次、计时 5 次。实际运行顺序见[轮次安排](../README.md#负载与执行顺序)，CSV 的行序仅用于组织数据。
 
 ## 复算端到端耗时
 
@@ -85,8 +91,8 @@ python -B inquant/extensions/vllm_v2/turboquant/evidence/verify.py --details
 
 | 文件 | 内容 |
 | --- | --- |
-| [models.csv](models.csv) | 六款模型的张量并行度、每卡 KV 池预算、V 组宽、解码 tile、封页批量和两档 TurboQuant 的 KV 分区数 |
+| [models.csv](models.csv) | 六款模型的张量并行度、每卡 KV 池预算、V 组宽、解码 tile、每批封存页数和两种 TurboQuant 配置的 KV 分区数 |
 | [screening.csv](screening.csv) | 每款模型 13 组候选配置的端到端耗时中位数，单位为秒 |
-| [measurements.csv](measurements.csv) | 六款模型、四轮、四种方法的 96 组记录。每组含 5 次端到端耗时（秒）、每卡活动 KV 和分配峰值（字节） |
+| [measurements.csv](measurements.csv) | 六款模型、四轮、四种方法的 96 组记录。每组含 5 次端到端耗时（秒）、每卡有效 KV 占用和显存分配峰值（字节） |
 
 [复算脚本](verify.py)核对三份 CSV 的 SHA-256、选参结果和全部 480 次计时，并从中提取 InQuant_DCU 和 TQ4 的 240 次计时单独核对摘要。`--details` 另列每轮 InQuant_DCU、TQ4 和 TQ3 的中位耗时及两项耗时变化。
