@@ -21,7 +21,6 @@ def install_engine(method, model):
     elif method in DTYPES:
         def create(args, max_len, *, tensor_parallel_size=1, worker_extension=None):
             from vllm.engine.arg_utils import AsyncEngineArgs
-            from vllm.v1.engine.async_llm import AsyncLLM
 
             turboquant.verify_overlay()
             opts = turboquant.engine_options(args.mode, getattr(model, method))
@@ -34,7 +33,7 @@ def install_engine(method, model):
                 enable_chunked_prefill=False, async_scheduling=False,
                 worker_extension_cls=REPORTER, disable_log_stats=True, **opts,
             )
-            return AsyncLLM.from_engine_args(engine_args)
+            return val.create_async_engine(engine_args)
 
         val.validate_rank_caches = turboquant.validate_rank_caches
         val.effective_bytes = turboquant.effective_bytes
@@ -65,7 +64,7 @@ def main():
         args.mode = DTYPES[method]
     install_engine(method, cfg)
     result = asyncio.run(val.benchmark(args))
-    val.write_result(args.output, result)
+    val.finish_validation(args.output, result)
 
 
 if __name__ == "__main__":

@@ -103,6 +103,25 @@ def test_signed_change_from_individual_rounds():
     assert result["tq3"]["mean_change_pct"] == 0
 
 
+def test_completed_arm_with_failed_teardown_cannot_enter_timing_table(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "turboquant", SimpleNamespace(overlay=lambda: nullcontext(tmp_path)))
+
+    def run(command, **kwargs):
+        if "stdout" in kwargs:
+            kwargs["stdout"].write("INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
+                                   "INQUANT_SHUTDOWN_END\nException ignored in: <function AsyncLLM.__del__>\n")
+
+    monkeypatch.setattr(run_32k.subprocess, "run", run)
+    output = tmp_path / "run"
+    spec = run_32k.plan("Qwen2.5-7B-Instruct", ["h1"], tmp_path, output)
+    with pytest.raises(RuntimeError, match="async_llm_finalizer"):
+        run_32k.execute(spec, tmp_path, output)
+    assert not (output / "summary.json").exists()
+
+
 def test_reject_inconsistent_timestamps_and_inputs():
     stream = [{"elapsed_s": float(i), "token_count": 1} for i in range(1, 129)]
     row = dict(prompt_sha256="a" * 64, output_token_ids=list(range(128)), output_tokens=128,

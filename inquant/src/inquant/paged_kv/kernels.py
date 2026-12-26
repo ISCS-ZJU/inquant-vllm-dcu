@@ -1,4 +1,6 @@
 """Fused paged K4/V2 decode. No dense history or host page lookup."""
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -103,13 +105,33 @@ def _paged_partials(Q, CACHE, BLOCKS, DENSE, PARTIAL, NEW_K, NEW_V,
 def paged_decode(query, cache, blocks, dense, num_pages, tail_tokens,
                  sink_tokens, layout, workspace, scale, output=None, *,
                  input_precision="ieee", tile=32, append=None):
-    if query.shape[0] != 1 or query.shape[-1] != 128 or query.dtype != torch.bfloat16:
+    if query.ndim != 3 or query.shape[0] != 1 or query.shape[-1] != 128 or query.dtype != torch.bfloat16:
         raise ValueError("Paged decode expects one BF16 query [1, heads, 128]")
     hq, hkv = query.shape[1], layout.heads
-    if hq % hkv or hq // hkv > 16:
+    if not hq or hq % hkv or hq // hkv > 16:
         raise ValueError("Expected 1..16 query heads per KV head")
-    if dense.ndim != 4 or dense.shape[:2] != (2, hkv) or dense.shape[-1] != layout.dim or not dense.is_contiguous():
+    if (dense.ndim != 4 or dense.shape[:2] != (2, hkv) or dense.shape[-1] != layout.dim
+            or not dense.is_contiguous() or dense.dtype != query.dtype or dense.device != query.device):
         raise ValueError("Expected contiguous dense KV [2, KV heads, sink slots + block size, channels]")
+    # Pages may be interleaved across layers, but each page contains densely
+    # packed bytes, including fields read through aligned FP32 pointers.
+    if (cache.ndim != 2 or cache.shape[1] != layout.page_bytes or cache.dtype != torch.uint8
+            or cache.device != query.device or cache.stride(1) != 1 or cache.stride(0) < layout.page_bytes
+            or cache.stride(0) % 4 or cache.storage_offset() % 4):
+        raise ValueError("Expected aligned packed uint8 pages with contiguous bytes within each page")
+    if (blocks.ndim != 1 or blocks.dtype not in (torch.int32, torch.int64)
+            or blocks.device != query.device or not 0 <= num_pages <= blocks.numel()):
+        raise ValueError("Expected a one-dimensional integer block table covering all sealed pages")
+    if output is not None:
+        if output.shape != query.shape or output.dtype != query.dtype or output.device != query.device:
+            raise ValueError("Paged decode output must match the query shape, dtype and device")
+        if not output.is_contiguous():
+            # Two [head, channel] positions alias iff their stride multiples
+            # meet within both dimensions. Preserve e.g. transposed outputs.
+            sh, sd = output.stride()[1:]
+            unit = math.gcd(sh, sd)
+            if sd == 0 or (sd // unit < hq and sh // unit < layout.dim):
+                raise ValueError("Paged decode output cannot have overlapping elements")
     sink_slots = dense.shape[2] - layout.block_size
     if not 0 <= sink_tokens <= sink_slots or not 0 <= tail_tokens <= layout.block_size:
         raise ValueError("Live sink and tail must fit their reserved slots")
@@ -117,11 +139,14 @@ def paged_decode(query, cache, blocks, dense, num_pages, tail_tokens,
         raise ValueError("Appending a token requires a live tail slot")
     if not query.is_contiguous():
         query = query.contiguous()
+    # The Triton kernels index BLOCKS and OUTPUT as flat arrays. Normalize
+    # only strided views and keep the usual vLLM path free of extra copies.
+    if not blocks.is_contiguous():
+        blocks = blocks[:num_pages].contiguous()
     # 每个封页一分区，BF16 sink 与 tail 共享额外一分区。
     parts = num_pages + 1
     scratch = workspace.acquire((hq, parts, 130), query.device)
-    if output is None:
-        output = torch.empty_like(query)
+    target = output if output is not None and output.is_contiguous() else torch.empty_like(query)
     if append is None:
         new_key = new_value = query
     else:
@@ -140,5 +165,7 @@ def paged_decode(query, cache, blocks, dense, num_pages, tail_tokens,
         *new_key.stride()[-2:], *new_value.stride()[-2:],
         num_warps=4,
     )
-    _reduce_partials[(hq, 4)](scratch, output, parts, 128, triton.next_power_of_2(parts), 32, num_warps=4)
-    return output
+    _reduce_partials[(hq, 4)](scratch, target, parts, 128, triton.next_power_of_2(parts), 32, num_warps=4)
+    if output is not None and target is not output:
+        return output.copy_(target)
+    return target

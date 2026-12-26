@@ -25,7 +25,15 @@ python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 
 这些命令检查海光 Worker 的缓存页分配与回收、Triton 写页、融合解码和 V 量化。多卡部署还可运行[双卡和四卡张量并行检查](inquant/extensions/vllm_v2/scripts/check_tensor_parallel.py)或[组合检查](inquant/extensions/vllm_v2/scripts/run_dcu_audit.py)。
 
-排查页表问题时，可设置 `INQUANT_V2_AUDIT_PAGES=1`，检查活动页是否重复、越界或改变已封存页的映射。该检查会触发设备同步，正式计时请关闭。组合检查的 benchmark 阶段每次生成 32 个 token，每种输入长度计时 2 次。复测表中 32K 结果请使用下方相应的命令。
+排查页表问题时，可设置 `INQUANT_V2_AUDIT_PAGES=1`，检查活动页是否重复、越界或改变已封存页的映射。该检查会触发设备同步，正式计时请关闭。组合检查的 benchmark 阶段按 Qwen2.5-7B-Instruct 单卡配置，每卡 KV 池为 3 GiB，每次生成 32 个 token，每种输入长度计时 2 次。其他模型请按下文设置各自的 KV 池预算。张量并行检查每卡预留 512 MiB，两个 32B 模型用双卡检查 BF16 时，请指定 `--prompt-lengths 3967`，以容纳额外生成的 32 个 token。复测表中 32K 结果请使用下方相应的命令。
+
+口令测试保留定长输出，判答只取首个结束符之前的文本，去除首尾空白后须与口令完全相同。若没有结束符，则检查整段输出。预热、计时或性能分析请求答错时，脚本保留 JSON 并以非零状态退出。组合检查先比较 BF16、reference 和 InQuant_DCU 三组，再单独运行 uniform 消融。默认情况下 uniform 答错也会导致失败。仅作诊断时可给 `run_dcu_audit.py` 加 `--uniform-diagnostic`，单跑 uniform 或 uniform-fused 可给 `run_validation.py` 加 `--diagnostic-only`。诊断结果不参与正式比较。
+
+给 `check_operators.py` 加 `--check-cancellation` 可额外检查 64 token 页尚未封存时的两组 BF16 抵消输入。报告列出 CPU FP32、设备原生 SDPA 和融合解码的结果。融合输出仍按原有 FP32 对照容差验收，超限时脚本返回非零状态。
+
+离线引擎默认最多等待 60 秒让工作进程退出，显式传入的超时值优先。这个上限仅用于进程清理，保持原有的请求排空策略。关闭调用成功返回后，析构函数再次调用关闭方法不会重复释放资源。组合检查和 TurboQuant 32K 启动脚本还会在子进程退出后核对完整日志。缺少关闭起止标记或 `MPClient: complete`、出现强制终止或 `AsyncLLM` 析构异常时，即使子进程返回 0 也会判定失败。
+
+单独运行时，请等生成进程正常退出，再运行 `compare_validation.py`。每个 JSON 文件都要有同目录、同名的 `.log` 文件，包含标准输出和标准错误。比较脚本核对退出标记和 JSON 文件的 SHA-256，并用本地分词器重新判答。若模型目录已移动，可传入 `--model` 指定同一检查点的新路径。
 
 CPU 回归测试覆盖参考计算、参数和数据校验。无加速卡时，依赖设备的用例会跳过。Linux CI 另用 `inquant[triton-check]` 离线编译 Triton 内核并通过 CPU 解释器测试归约。海光内核的编译和执行仍需在配套环境中验证。
 
@@ -41,13 +49,17 @@ python -m pytest inquant/tests inquant/extensions/vllm_v2/tests inquant/extensio
 ```bash
 checks=inquant/extensions/vllm_v2/scripts
 model=/path/to/Qwen2.5-7B-Instruct
+mkdir -p outputs/dcu
+export VLLM_LOGGING_LEVEL=INFO
 common=(--model "$model" --prompt-lengths 32640 --decode-tokens 128
         --max-model-len 32768 --block-size 64 --kv-cache-memory-bytes 3221225472
         --keys 87264 31957 --warmups-per-length 2 --repetitions 5)
-python "$checks/run_validation.py" --mode bf16 --output outputs/dcu/bf16.json "${common[@]}"
+python "$checks/run_validation.py" --mode bf16 --output outputs/dcu/bf16.json "${common[@]}" \
+    > outputs/dcu/bf16.log 2>&1
 python "$checks/run_validation.py" --mode InQuant_DCU --donor triton --donor-policy min_error \
     --borrow-pairs adaptive --adaptive-k-writer triton --value-backend triton \
-    --tile 32 --seal-batch-pages 128 --output outputs/dcu/InQuant_DCU.json "${common[@]}"
+    --tile 32 --seal-batch-pages 128 --output outputs/dcu/InQuant_DCU.json "${common[@]}" \
+    > outputs/dcu/InQuant_DCU.log 2>&1
 python "$checks/compare_validation.py" outputs/dcu/bf16.json outputs/dcu/InQuant_DCU.json
 ```
 

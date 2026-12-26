@@ -9,7 +9,8 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from run_validation import INQUANT_DCU
+from dcu_check_result import checks_passed
+from run_validation import INQUANT_DCU, shutdown_issues
 
 
 @dataclass(frozen=True)
@@ -19,22 +20,30 @@ class Step:
     stdout: str | None = None
 
 
-def plan(phase, model, run_dir):
+def plan(phase, model, run_dir, *, uniform_diagnostic=False):
     scripts = Path(__file__).resolve().parent
 
     def python(script, *flags):
         return (sys.executable, str(scripts / script), *flags)
 
     def generation(mode, name, prompt_lengths, repetitions, cache_bytes):
+        extra = ()
+        if mode in ("reference", INQUANT_DCU):
+            extra = ("--donor", "triton", "--donor-policy", "min_error", "--borrow-pairs", "adaptive",
+                     "--adaptive-k-writer", "triton", "--value-backend", "triton", "--seal-batch-pages", "128")
+        elif mode == "uniform":
+            extra = ("--seal-batch-pages", "128")
+            if uniform_diagnostic:
+                extra += ("--diagnostic-only",)
         return Step(name, python(
             "run_validation.py", "--platform", "dcu", "--model", str(model), "--mode", mode,
             "--prompt-lengths", *prompt_lengths, "--decode-tokens", "32", "--keys", "87264", "31957",
             "--block-size", "64", "--repetitions", str(repetitions),
-            "--kv-cache-memory-bytes", str(cache_bytes), "--output", str(run_dir / f"{name}.json"),
+            "--kv-cache-memory-bytes", str(cache_bytes), *extra, "--output", str(run_dir / f"{name}.json"),
         ))
 
     # 先验收原生 BF16 和参考借槽路径，再运行算子。正式对照共用同一组输入、输出长度和 KV 预算。
-    modes = ("bf16", "reference", INQUANT_DCU, "uniform")
+    modes = ("bf16", "reference", INQUANT_DCU)
     phases = {
         "preflight": [
             Step("hcu-doctor", (sys.executable, "-m", "vllm_hcu.doctor", "--json"), "hcu-doctor.json"),
@@ -49,13 +58,14 @@ def plan(phase, model, run_dir):
             *(generation(mode, mode, ("255", "4095", "32703"), 2, 3221225472) for mode in modes),
             Step("comparison", python("compare_validation.py",
                                      *(str(run_dir / f"{mode}.json") for mode in modes)), "comparison.md"),
+            generation("uniform", "uniform", ("255", "4095", "32703"), 2, 3221225472),
         ],
     }
     selected = [step for group in phases.values() for step in group] if phase == "all" else phases[phase]
     return [Step("pip-freeze", (sys.executable, "-m", "pip", "freeze"), "pip-freeze.txt"), *selected]
 
 
-def operator_failures(path):
+def operator_status(path):
     report = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(report, dict) or not isinstance(report.get("checks"), list) or not report["checks"]:
         raise ValueError("Expected a nonempty checks list in the operator report")
@@ -68,7 +78,7 @@ def operator_failures(path):
         if not row["passed"]:
             failures.append({"check": row["check"], "required": row["required"],
                              "error_kind": row.get("error_kind", "unclassified")})
-    return failures
+    return report.get("passed") is True and checks_passed(report["checks"]), failures
 
 
 def execute(steps, run_dir, env):
@@ -94,15 +104,37 @@ def execute(steps, run_dir, env):
         details = {}
         if step.name == "operators":
             try:
-                details["failures"] = operator_failures(run_dir / "operators.json")
+                passed, details["failures"] = operator_status(run_dir / "operators.json")
+                if not passed:
+                    details["operator_report_error"] = "Operator report failed"
             except (OSError, ValueError) as error:
                 details["operator_report_error"] = f"{type(error).__name__}: {error}"
+        elif step.name == "uniform" and "--diagnostic-only" in step.command and not code:
+            try:
+                diagnostic = json.loads((run_dir / "uniform.json").read_text(encoding="utf-8"))
+                rows = diagnostic["requests"]
+                if (not isinstance(diagnostic["config"], dict)
+                        or diagnostic["config"].get("diagnostic_only") is not True
+                        or diagnostic["config"].get("mode") != "uniform"
+                        or not isinstance(rows, list) or not rows or any(type(r["correct"]) is not bool for r in rows)):
+                    raise ValueError("Invalid diagnostic requests")
+                details["diagnostic_only"] = True
+                details["passkey_correct"] = sum(r["correct"] for r in rows)
+                details["passkey_total"] = len(rows)
+                print(f"Uniform diagnostic only. Passkeys {details['passkey_correct']}/{len(rows)}")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                details["diagnostic_report_error"] = f"{type(error).__name__}: {error}"
+        if len(step.command) > 1 and Path(step.command[1]).name == "run_validation.py":
+            details["shutdown_issues"] = shutdown_issues(log)
         append_status(step=step.name, status="finished", return_code=code, **details)
         if code:
             print(f"{step.name} exited with {code}. See {log}", file=sys.stderr)
             return code
-        if "operator_report_error" in details:
-            print(f"Could not verify the operator report. See {run_dir / 'steps.jsonl'}", file=sys.stderr)
+        if details.get("shutdown_issues"):
+            print(f"Engine shutdown failed for {step.name}. See {log}", file=sys.stderr)
+            return 1
+        if "operator_report_error" in details or "diagnostic_report_error" in details:
+            print(f"Could not verify the {step.name} report. See {run_dir / 'steps.jsonl'}", file=sys.stderr)
             return 1
     print(f"Results: {run_dir}")
     return 0
@@ -115,6 +147,8 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--output", type=Path, default=Path("outputs/dcu"))
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them")
+    parser.add_argument("--uniform-diagnostic", action="store_true",
+                        help="Record uniform passkey misses separately without failing the benchmark")
     args = parser.parse_args()
     model = args.model.resolve() if args.model else None
     if args.phase in ("all", "smoke", "benchmark") and (model is None or not (model / "config.json").is_file()):
@@ -124,6 +158,7 @@ def main():
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     env.setdefault("VLLM_PLUGINS", "hcu,hcu_model,hcu_ops,inquant_v2")
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+    env["VLLM_LOGGING_LEVEL"] = "INFO"
     # 新建运行目录，避免失败后复跑覆盖上一轮的原始结果。
     output = args.output.resolve()
     if args.dry_run:
@@ -131,7 +166,7 @@ def main():
     else:
         output.mkdir(parents=True, exist_ok=True)
         run_dir = Path(mkdtemp(prefix=f"{args.phase}-", dir=output))
-    steps = plan(args.phase, model, run_dir)
+    steps = plan(args.phase, model, run_dir, uniform_diagnostic=args.uniform_diagnostic)
     report = {
         "phase": args.phase, "cwd": str(Path.cwd()),
         "environment": {name: env.get(name) for name in (

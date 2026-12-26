@@ -1,12 +1,13 @@
 """Compare K4/V2 experiments over identical tokenized requests."""
 import argparse
 import collections
+import hashlib
 import json
 import math
 from pathlib import Path
 from statistics import median
 
-from run_validation import method_label
+from run_validation import PASSKEY_PROTOCOL, method_label, passkey_result, passkey_stops, shutdown_issues
 
 REFERENCES = {"fused": "reference", "uniform-fused": "uniform"}
 
@@ -27,11 +28,22 @@ def request_identity(row):
     return tuple(row.get(k) for k in ("trial", "prompt_sha256", "prompt_tokens", "output_tokens", "passkey"))
 
 
-def check_protocol(result):
+def check_protocol(result, *, tokenizer=None):
     config = result["config"]
+    protocol = result.get("passkey_protocol")
+    stops = result.get("passkey_stop_token_ids")
+    if protocol is not None:
+        if (protocol != PASSKEY_PROTOCOL or not isinstance(stops, list) or not stops
+                or not all(type(t) is int and t >= 0 for t in stops)):
+            raise ValueError("Invalid passkey protocol or stop tokens")
+    elif stops is not None or "diagnostic_only" in config:
+        raise ValueError("Missing passkey protocol")
     if config.get("audit_pages", False) not in (False, "0"):
         raise ValueError("Page audit adds synchronization and cannot be used for timing comparisons")
     rows, warmups = result["requests"], result.get("warmup_requests", [])
+    if not rows:
+        raise ValueError("Missing measured requests")
+    profile = [result["profile_request"]] if "profile_request" in result else []
     per_length = config.get("warmups_per_length")
     if bool(config.get("profile_trace")) != ("profile_request" in result):
         raise ValueError("Missing or unexpected profile request")
@@ -47,6 +59,19 @@ def check_protocol(result):
             expected = [("warmup", min(lengths))] if "build_sha256" in result or warmups else []
         if [(r["trial"], r["prompt_tokens"]) for r in warmups] != expected:
             raise ValueError("Wrong warmup coverage")
+        if profile and (len(lengths) != 1 or profile[0]["trial"] != f"profile-{lengths[0]}"
+                        or profile[0]["prompt_tokens"] != lengths[0]):
+            raise ValueError("Wrong profile request")
+        keys = config.get("keys")
+        if keys is not None or protocol is not None:
+            if not isinstance(keys, list) or not keys or not all(type(k) is int for k in keys):
+                raise ValueError("Missing passkeys")
+            for batch, count in ((rows, config["repetitions"]), (warmups, per_length or 1), (profile, 1)):
+                for index, row in enumerate(batch):
+                    if row.get("passkey") != keys[(index % count) % len(keys)]:
+                        raise ValueError(f"Wrong passkey in {row['trial']}")
+    elif protocol is not None:
+        raise ValueError("Missing prompt lengths")
     if per_length is not None and (per_length < 1 or not warmups):
         raise ValueError("Missing warmup requests")
     if "build_sha256" in result:
@@ -57,13 +82,27 @@ def check_protocol(result):
         monitored = "allocator_memory" in r or "allocator_memory_by_rank" in r
         if monitored != bool(config.get("measure_memory_peaks")):
             raise ValueError("Inconsistent allocator measurement")
-        if ("mode" in config or "correct" in r) and r.get("correct") is not True:
+    for r in rows + warmups + profile:
+        if ("mode" in config or protocol is not None or "correct" in r) and r.get("correct") is not True:
             raise ValueError(f"Failed passkey retrieval: {r['trial']}")
-    for r in rows + warmups + ([result["profile_request"]] if "profile_request" in result else []):
         if r["output_tokens"] != config.get("decode_tokens", r["output_tokens"]):
             raise ValueError(f"Wrong output length: {r['trial']}")
-        if "output_token_ids" in r and len(r["output_token_ids"]) != r["output_tokens"]:
+        ids = r.get("output_token_ids")
+        if ("mode" in config or protocol is not None or ids is not None) and (
+                not isinstance(ids, list) or not ids or len(ids) != r["output_tokens"]
+                or not all(type(t) is int and t >= 0 for t in ids)):
             raise ValueError(f"Incomplete output: {r['trial']}")
+        if ("finish_reason" in r or protocol is not None) and r.get("finish_reason") != "length":
+            raise ValueError(f"Unexpected finish reason: {r['trial']}")
+        if protocol is not None:
+            end = next((i for i, t in enumerate(ids) if t in stops), len(ids))
+            key = str(r["passkey"])
+            if (not end or r.get("answer_token_ids") != ids[:end]
+                    or r.get("answer_before_eos") != key or not isinstance(r.get("text"), str)
+                    or not r["text"].lstrip().startswith(key)):
+                raise ValueError(f"Inconsistent answer before EOS: {r['trial']}")
+            if tokenizer is not None and not passkey_result(tokenizer, ids, stops, r["passkey"])["correct"]:
+                raise ValueError(f"Decoded answer before EOS does not match passkey: {r['trial']}")
         if (per_length is not None) != ("stream_updates" in r):
             raise ValueError("Inconsistent stream capture")
         if "stream_updates" in r:
@@ -75,6 +114,8 @@ def check_protocol(result):
                     or any(a >= b for a, b in zip(times, times[1:]))
                     or times[0] != r["ttft_s"] or not math.isclose(times[-1], request_e2e_s(r))):
                 raise ValueError(f"Incomplete stream or inconsistent timing: {r['trial']}")
+    if config.get("diagnostic_only", False) is not False:
+        raise ValueError("Diagnostic-only results cannot be used for timing comparisons")
 
 
 def paired_requests(baseline, candidate):
@@ -93,7 +134,8 @@ def paired_requests(baseline, candidate):
         raise ValueError("Different profile settings")
     if a.get("tensor_parallel_size", 1) != b.get("tensor_parallel_size", 1):
         raise ValueError("Different tensor parallel sizes")
-    for name in ("max_model_len", "timing_scope", "ignore_eos", "fixed_output_length", "build_sha256"):
+    for name in ("max_model_len", "timing_scope", "ignore_eos", "fixed_output_length", "build_sha256",
+                 "passkey_protocol", "passkey_stop_token_ids"):
         if baseline.get(name) != candidate.get(name):
             raise ValueError(f"Different measured protocol: {name}")
     devices = lambda run: [cache["device"] for cache in worker_caches(run)]
@@ -134,15 +176,45 @@ def decode_intervals(rows, block_size):
     return complete_streams, boundary, ordinary
 
 
+def load_result(path):
+    raw = path.read_bytes()
+    log = path.with_suffix(".log")
+    issues = shutdown_issues(log, result_sha256=hashlib.sha256(raw).hexdigest())
+    if issues:
+        raise ValueError(f"{log}: {', '.join(issues)}")
+    result = json.loads(raw)
+    if result.get("passkey_protocol") != PASSKEY_PROTOCOL:
+        raise ValueError(f"{path}: missing or invalid passkey protocol")
+    return result
+
+
+def check_answers(configs, model):
+    from transformers import AutoTokenizer
+
+    if model is None:
+        model = Path(next(iter(configs.values()))["config"]["model"])
+    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True, trust_remote_code=False)
+    stops = passkey_stops(tokenizer, config)
+    for mode, result in configs.items():
+        if result["passkey_stop_token_ids"] != stops:
+            raise ValueError(f"{mode}: stop tokens differ from the local checkpoint")
+        check_protocol(result, tokenizer=tokenizer)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", type=Path, nargs="+")
+    parser.add_argument("results", type=Path, nargs="+", help="JSON results with matching sibling .log files")
+    parser.add_argument("--model", type=Path, help="Local checkpoint for decoding if the recorded path has moved")
     parser.add_argument("--decode-breakdown", action="store_true",
                         help="Report delivered-token intervals at page boundaries and ordinary steps")
     args = parser.parse_args()
     configs = {}
     for path in args.results:
-        result = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            result = load_result(path)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         mode = result["config"]["mode"]
         if mode in configs:
             parser.error(f"Duplicate mode {mode}")
@@ -155,6 +227,10 @@ def main():
                 break
         else:
             parser.error("Include BF16 or a reference/fused or uniform/uniform-fused pair")
+    try:
+        check_answers(configs, args.model)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     decode_rows = []
     print("| mode | input | TTFT ms | decode ms/token | E2E ms | output tok/s | effective KV MiB | active pages MiB | pool MiB | passkey | exact output vs reference |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")

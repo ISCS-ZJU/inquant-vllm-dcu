@@ -127,17 +127,33 @@ def test_page_audit_does_not_count_as_a_timing_run():
 def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
         mode, reference, tmp_path, monkeypatch, capsys):
     from compare_validation import main, paired_requests
+    from run_validation import PASSKEY_PROTOCOL, finish_validation
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    raw = Tokenizer(models.WordLevel({"123": 0, "<eos>": 1, " ": 2}))
+    PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>").save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text('{"eos_token_id": 1}')
 
     control = benchmark(reference)
+    control["config"]["keys"] = [123]
+    control.update(passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=[1])
+    for row in control["requests"] + control["warmup_requests"]:
+        row.update(output_token_ids=[0, 1], answer_token_ids=[0], answer_before_eos="123",
+                   text="123", finish_reason="length")
     candidate = deepcopy(control)
     candidate["config"]["mode"] = mode
-    candidate["requests"][1]["output_token_ids"][1] = 42
+    candidate["requests"][1].update(output_token_ids=[0, 2], answer_token_ids=[0, 2], text="123  ")
     paths = []
+    capsys.readouterr()
     for data in (control, candidate):
         path = tmp_path / (data["config"]["mode"] + ".json")
-        path.write_text(json.dumps(data), encoding="utf-8")
+        finish_validation(path, data)
+        path.with_suffix(".log").write_text(
+            "INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
+            "INQUANT_SHUTDOWN_END\n" + capsys.readouterr().err, encoding="utf-8")
         paths.append(str(path))
-    monkeypatch.setattr(sys, "argv", ["compare_validation.py", *paths])
+    monkeypatch.setattr(sys, "argv", ["compare_validation.py", "--model", str(tmp_path), *paths])
     main()
     assert f"1/2 vs {reference}" in capsys.readouterr().out
     candidate["config"]["value_group_size"] = 32

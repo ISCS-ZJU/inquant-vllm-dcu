@@ -46,6 +46,7 @@ METHODS = ("bf16", "iq", "tq4", "tq3")
 DTYPES = {"tq4": "turboquant_4bit_nc", "tq3": "turboquant_3bit_nc"}
 ENV = {
     "OMP_NUM_THREADS": "2",
+    "VLLM_LOGGING_LEVEL": "INFO",
     "VLLM_PLUGINS": "hcu,hcu_model,hcu_ops,inquant_v2",
     "VLLM_USE_V2_MODEL_RUNNER": "1", "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     "VLLM_HOST_IP": "127.0.0.1", "NCCL_SOCKET_IFNAME": "lo",
@@ -118,6 +119,11 @@ def environment(method=None, overlay=None):
 def execute(spec, weights, output):
     import turboquant
     from benchmark_results import audit, summarize
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        from run_validation import shutdown_issues
+    finally:
+        sys.path.pop(0)
 
     model = spec["model"]
     output.mkdir(parents=True, exist_ok=False)
@@ -136,6 +142,9 @@ def execute(spec, weights, output):
             with log.open("x", encoding="utf-8") as stream:
                 subprocess.run(cmd, env=environment(method, overlay), check=True,
                                stdout=stream, stderr=subprocess.STDOUT)
+            issues = shutdown_issues(log)
+            if issues:
+                raise RuntimeError(f"Engine shutdown failed for {tag} ({', '.join(issues)}). See {log}")
             result = json.loads((output / f"{tag}.json").read_text(encoding="utf-8"))
             row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations)
             rows.setdefault(block, {})[method] = row

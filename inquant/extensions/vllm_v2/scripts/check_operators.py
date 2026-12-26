@@ -29,16 +29,19 @@ def record(checks, name, *, required=True, **details):
 
 
 def decode_oracle(query, pages, dense, layout, tail, sink, scale):
-    keys, values = unpack_pages_reference(pages.cpu(), layout)
     dense = dense.cpu()
     tail_start = dense.shape[2] - layout.block_size
-    logical = []
-    for index, tensor in enumerate((keys, values)):
-        history = tensor.transpose(0, 1).reshape(layout.heads, -1, layout.dim)
-        sequence = torch.cat((dense[index, :, :sink], history[:, sink:],
-                              dense[index, :, tail_start:tail_start + tail]), dim=1)
-        logical.append(sequence.float())
-    keys, values = logical
+    dense_tail = dense[:, :, tail_start:tail_start + tail]
+    if pages.shape[0]:
+        logical = []
+        for index, tensor in enumerate(unpack_pages_reference(pages.cpu(), layout)):
+            history = tensor.transpose(0, 1).reshape(layout.heads, -1, layout.dim)
+            sequence = torch.cat((dense[index, :, :sink], history[:, sink:], dense_tail[index]), dim=1)
+            logical.append(sequence.float())
+        keys, values = logical
+    else:
+        # Before the first page seals, the tail already contains the live sink tokens.
+        keys, values = dense_tail.float().unbind()
     grouped_query = query.cpu().float().reshape(layout.heads, -1, layout.dim)
     scores = torch.bmm(grouped_query, keys.transpose(1, 2)) * scale
     return torch.bmm(scores.softmax(dim=-1), values).reshape(query.shape)
@@ -51,6 +54,60 @@ def compare_decode(actual, expected, row):
     delta = actual - expected
     row.update(max_abs_error=delta.abs().max().item(), rmse=delta.square().mean().sqrt().item())
     torch.testing.assert_close(actual, expected, atol=ATOL, rtol=RTOL)
+
+
+def cancellation_case(tokens, layout, row):
+    """Cross-check two independent CPU references before launching the device probe."""
+    q = torch.ones((1, 7 * layout.heads, layout.dim), dtype=torch.bfloat16)
+    k = torch.zeros((tokens, layout.heads, layout.dim), dtype=q.dtype)
+    v = torch.zeros_like(k)
+    if tokens == 17:
+        k[1:, :, :8] = -1
+        k[1::2, :, 8], k[2::2, :, 8] = 206 / 1024, 208 / 1024
+        v[1::2, :, 0], v[2::2, :, 0] = -6, 6
+    elif tokens == 2:
+        k.fill_(1)
+        k[1, :, 0] = 251 / 256
+        v[0, :, 0], v[1, :, 0] = 32, -32
+    else:
+        raise ValueError("Expected a 2- or 17-token cancellation case")
+    # The heads have identical inputs, so one scalar dot product suffices for each score.
+    scale = 128 ** -0.5
+    scores = k[:, 0].float().sum(-1) * scale
+    expected = torch.zeros_like(q, dtype=torch.float32)
+    expected[..., 0] = scores.softmax(0) @ v[:, 0, 0].float()
+    dense = q.new_zeros((2, layout.heads, layout.block_size + 4, layout.dim))
+    sink = min(4, tokens)
+    for dst, source in zip(dense, (k, v)):
+        dst[:, :sink].copy_(source[:sink].transpose(0, 1))
+        dst[:, 4:4 + tokens].copy_(source.transpose(0, 1))
+    pages = torch.empty((0, layout.page_bytes), dtype=torch.uint8)
+    oracle = decode_oracle(q, pages, dense, layout, tokens, sink, scale)
+    row.update(fp32=float(expected[0, 0, 0]), oracle_fp32=float(oracle[0, 0, 0]),
+               oracle_max_abs_error=float((oracle - expected).abs().max()))
+    torch.testing.assert_close(oracle, expected, atol=1e-5, rtol=0)
+    return q, k, v, dense, sink, scale, expected
+
+
+def probe_cancellation(tokens, tile, group_size, row):
+    """Compare fused and native BF16 attention to FP32 before the first page seals."""
+    layout = PageLayout(64, 4, value_group_size=group_size)
+    q, k, v, dense, sink, scale, expected = cancellation_case(tokens, layout, row)
+    q, k, v = q.cuda(), k.cuda(), v.cuda()
+    native = torch.nn.functional.scaled_dot_product_attention(
+        *(t.transpose(0, 1).unsqueeze(0) for t in (q, k, v)), enable_gqa=True, scale=scale,
+    )[0].transpose(0, 1).float().cpu()
+    if not torch.isfinite(native).all():
+        raise AssertionError("Native SDPA returned NaN or infinity")
+    row.update(native=float(native[0, 0, 0]),
+               native_max_abs_error=float((native - expected).abs().max()))
+    pool = q.new_zeros((2, layout.page_bytes), dtype=torch.uint8)
+    ids = torch.ones(1, dtype=torch.int32, device=q.device)
+    actual = paged_decode(q, pool, ids, dense.cuda(), 0, tokens, sink, layout, SharedDecodeWorkspace(),
+                          scale, tile=tile, input_precision="ieee")
+    if torch.isfinite(actual).all():
+        row.update(fused=float(actual[0, 0, 0]), vs_native_max_abs=float((actual.float().cpu() - native).abs().max()))
+    compare_decode(actual, expected, row)
 
 
 def probe(block, tiles, checks, *, value_group_size=64):
@@ -192,6 +249,8 @@ def main():
     parser.add_argument("--tiles", type=int, choices=[16, 32, 64], nargs="+", default=[16, 32, 64])
     parser.add_argument("--value-group-size", type=int, choices=(32, 64), default=64)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--check-cancellation", action="store_true",
+                        help="Also gate two uncompressed cancellation cases against FP32 at block size 64")
     args = parser.parse_args()
 
     checks = []
@@ -208,6 +267,11 @@ def main():
         if 64 in args.block_sizes:
             with record(checks, "torch_reference_long", block=64):
                 probe_long_decode(args.tiles, checks, value_group_size=args.value_group_size)
+        if args.check_cancellation:
+            for tokens in (2, 17):
+                for tile in args.tiles:
+                    with record(checks, "bf16_cancellation", block=64, tokens=tokens, tile=tile) as row:
+                        probe_cancellation(tokens, tile, args.value_group_size, row)
     passed = checks_passed(checks)
     result = {"runtime": runtime, "atol": ATOL, "rtol": RTOL, "value_group_size": args.value_group_size,
               "passed": passed, "checks": checks}

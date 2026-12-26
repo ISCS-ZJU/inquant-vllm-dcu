@@ -8,13 +8,36 @@ import json
 import math
 import os
 from pathlib import Path
-import re
+import sys
 from time import perf_counter
 
 
 UNIFORM_MODES = ("uniform", "uniform-fused")
 FUSED_MODES = ("fused", "uniform-fused")
 INQUANT_DCU = "InQuant_DCU"
+PASSKEY_PROTOCOL = "exact-before-eos-v1"
+
+
+def passkey_stops(tokenizer, model_config):
+    """Qwen checkpoints can use both an end-of-turn token and end-of-text."""
+    stops = set()
+    for value in (tokenizer.eos_token_id, model_config.get("eos_token_id")):
+        for token in value if isinstance(value, (list, tuple)) else [value]:
+            if type(token) is int and token >= 0:
+                stops.add(token)
+    for name in ("<|im_end|>", "<|endoftext|>"):
+        if name in tokenizer.all_special_tokens:
+            stops.add(tokenizer.convert_tokens_to_ids(name))
+    if not stops:
+        raise ValueError("Missing end-of-answer token for the passkey test")
+    return sorted(stops)
+
+
+def passkey_result(tokenizer, tokens, stops, key):
+    # Fixed-length timing deliberately continues after the model finishes.
+    end = next((i for i, token in enumerate(tokens) if token in stops), len(tokens))
+    answer = tokenizer.decode(tokens[:end], skip_special_tokens=False).strip()
+    return {"answer_before_eos": answer, "answer_token_ids": list(tokens[:end]), "correct": answer == str(key)}
 
 
 def method_label(mode):
@@ -38,6 +61,8 @@ def arguments():
     parser.add_argument("--platform", choices=("dcu",), default="dcu")
     add_mode_argument(parser, ("bf16", "uniform", "uniform-fused", "reference", "fused"), required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--diagnostic-only", action="store_true",
+                        help="Record uniform ablation misses without treating this run as an acceptance test")
     parser.add_argument("--prompt-lengths", nargs="+", type=int, default=[255, 4095, 32703])
     parser.add_argument("--decode-tokens", type=int, default=32)
     parser.add_argument("--max-model-len", type=int,
@@ -70,6 +95,8 @@ def arguments():
     parser.add_argument("--tile", choices=[16, 32, 64], type=int, default=32)
     parser.add_argument("--keys", type=int, nargs="+", default=[87264, 31957, 64083])
     args = parser.parse_args()
+    if args.diagnostic_only and args.mode not in UNIFORM_MODES:
+        parser.error("--diagnostic-only is limited to uniform ablations")
     if not args.model.is_dir() or not (args.model / "config.json").is_file():
         parser.error("Supply the local Qwen checkpoint directory")
     if args.decode_tokens < 2 or args.repetitions < 1 or min(args.prompt_lengths) < 128:
@@ -245,9 +272,63 @@ def validate_rank_caches(reports, args, shape, *, check_execution=True):
             raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
 
 
+def create_async_engine(engine_args):
+    """Give the offline worker time to exit and keep AsyncLLM.__del__ idempotent."""
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    class OfflineAsyncLLM(AsyncLLM):
+        _inquant_shutdown_complete = False
+
+        def shutdown(self, timeout=None):
+            # The pinned AsyncLLM calls self.shutdown() again during finalization,
+            # potentially after Python has cleared module globals.
+            if self._inquant_shutdown_complete:
+                return
+            # EngineCore can still be exiting after 15s on HCU, even once
+            # Python finalizers have run. Bound the wait for this offline
+            # worker separately from request draining and keep explicit limits.
+            grace = 60.0 if timeout is None else timeout
+            try:
+                print(f"INQUANT_SHUTDOWN_BEGIN timeout={grace}", file=sys.stderr, flush=True)
+            finally:
+                # A closed log pipe must never keep the worker alive.
+                super().shutdown(timeout=grace)
+                self._inquant_shutdown_complete = True
+            print("INQUANT_SHUTDOWN_END", file=sys.stderr, flush=True)
+
+    return OfflineAsyncLLM.from_engine_args(engine_args)
+
+
+def shutdown_issues(log, *, result_sha256=None):
+    """Inspect the complete child log, including events after result serialization."""
+    markers = []
+    results = []
+    problems = set()
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if line.startswith("INQUANT_SHUTDOWN_BEGIN "):
+                markers.append("begin")
+            elif "[shutdown] MPClient: complete" in line:
+                markers.append("client_complete")
+            elif line.strip() == "INQUANT_SHUTDOWN_END":
+                markers.append("end")
+            elif line.startswith("INQUANT_RESULT_SHA256 "):
+                results.append(line.split(" ", 1)[1].strip())
+                if markers != ["begin", "client_complete", "end"]:
+                    problems.add("result_before_shutdown")
+            if "[shutdown]" in line and "force killing remaining process" in line:
+                problems.add("forced_worker_exit")
+            if "Exception ignored in:" in line and "AsyncLLM.__del__" in line:
+                problems.add("async_llm_finalizer")
+    if markers != ["begin", "client_complete", "end"]:
+        problems.add("incomplete_or_repeated_shutdown")
+    if result_sha256 is not None and results != [result_sha256]:
+        problems.add("missing_or_mismatched_result")
+    return sorted(problems)
+
+
 def create_engine(args, max_len, *, tensor_parallel_size=1, worker_extension=None):
     from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.v1.engine.async_llm import AsyncLLM
 
     atn = {"backend": "CUSTOM"} if args.mode != "bf16" else {}
     if args.mode == "bf16" and args.native_backend:
@@ -266,7 +347,7 @@ def create_engine(args, max_len, *, tensor_parallel_size=1, worker_extension=Non
         worker_extension_cls=worker_extension,
         attention_config=atn, disable_log_stats=True,
     )
-    return AsyncLLM.from_engine_args(engine_args)
+    return create_async_engine(engine_args)
 
 
 def runtime_versions():
@@ -313,13 +394,13 @@ async def benchmark(args):
     audit_pages = os.getenv("INQUANT_V2_AUDIT_PAGES") == "1"
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     model_config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
+    stops = passkey_stops(tokenizer, model_config)
     non_thinking = model_config.get("model_type") == "qwen3"
     max_len = getattr(args, "max_model_len", None) or max(args.prompt_lengths) + args.decode_tokens
     tp = getattr(args, "tensor_parallel_size", 1)
     shape = tensor_parallel_shape(args.model, tp)
     profile_trace = getattr(args, "profile_trace", None)
     extension = "check_tensor_parallel.TensorParallelReporter" if tp > 1 and profile_trace is None else None
-    engine = create_engine(args, max_len, tensor_parallel_size=tp, worker_extension=extension)
     results = []
     warmups = []
     profile_request = None
@@ -358,17 +439,16 @@ async def benchmark(args):
                 generated.extend(token_ids)
         if record_stream:
             print(f"REQUEST_END {trial}", flush=True)
-        if len(generated) != args.decode_tokens or first is None:
+        if len(generated) != args.decode_tokens or first is None or finish_reason != "length":
             raise RuntimeError(f"Unexpected output length for {trial}")
         text = tokenizer.decode(generated, skip_special_tokens=True)
-        answer = re.search(r"\d+", text)
         count = len(generated)
         elapsed = last - start
         result = {
             "trial": trial, "prompt_tokens": length,
             "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
             "output_tokens": count, "output_token_ids": generated, "text": text,
-            "passkey": key, "correct": bool(answer and answer.group() == str(key)),
+            "passkey": key, **passkey_result(tokenizer, generated, stops, key),
             "ttft_s": first - start, "mean_decode_s": (last - first) / (count - 1),
             "e2e_s": elapsed, "finish_reason": finish_reason, "output_tokens_per_s": count / elapsed,
         }
@@ -385,6 +465,7 @@ async def benchmark(args):
                 result["allocator_memory"] = peaks[0]
         return result
 
+    engine = create_engine(args, max_len, tensor_parallel_size=tp, worker_extension=extension)
     try:
         # Validate the live Worker and check the layer views before measuring requests.
         if tp > 1:
@@ -428,6 +509,7 @@ async def benchmark(args):
     finally:
         engine.shutdown()
     result = dict(config={**vars(args), "audit_pages": audit_pages}, versions=runtime_versions(),
+                  passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=stops,
                   requests=results, max_model_len=max_len,
                   build_sha256=build_sha256, warmup_requests=warmups,
                   fixed_output_length=True, ignore_eos=True,
@@ -475,11 +557,32 @@ def configure_runtime(selection):
 def write_result(output, result):
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = output.with_suffix(".partial")
-    temp.write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+    data = (json.dumps(result, indent=2, default=str) + "\n").encode("utf-8")
+    temp.write_bytes(data)
     temp.replace(output)
+    return hashlib.sha256(data).hexdigest()
+
+
+def finish_validation(output, result):
+    """Persist failed runs too. A completed generation is not a retrieval verdict."""
+    digest = write_result(output, result)
+    print(f"INQUANT_RESULT_SHA256 {digest}", file=sys.stderr, flush=True)
+    rows = result["requests"]
+    if not rows:
+        raise SystemExit("Missing passkey requests")
+    checked = rows + result["warmup_requests"]
+    if "profile_request" in result:
+        checked.append(result["profile_request"])
+    misses = [r["trial"] for r in checked if r.get("correct") is not True]
+    if misses:
+        message = f"Failed passkey retrieval in {output}: {', '.join(misses)}"
+        config = result["config"]
+        if config.get("diagnostic_only") is not True or config["mode"] not in UNIFORM_MODES:
+            raise SystemExit(message)
+        print(f"Diagnostic only. {message}", file=sys.stderr)
 
 
 if __name__ == "__main__":
     selection = arguments()
     configure_runtime(selection)
-    write_result(selection.output, asyncio.run(benchmark(selection)))
+    finish_validation(selection.output, asyncio.run(benchmark(selection)))

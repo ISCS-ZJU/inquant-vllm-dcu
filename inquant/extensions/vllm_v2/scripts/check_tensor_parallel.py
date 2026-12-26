@@ -4,12 +4,11 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-import re
 
 from inquant_vllm_v2.report import MemoryReporter
 from run_validation import (
     add_mode_argument, configure_runtime, create_engine, make_prompt, runtime_versions, tensor_parallel_shape,
-    validate_rank_caches, validate_rank_probes, write_result,
+    passkey_result, passkey_stops, validate_rank_caches, validate_rank_probes, write_result,
 )
 
 
@@ -37,6 +36,7 @@ async def check(args):
     shape = tensor_parallel_shape(args.model, tp)
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     model_config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
+    stops = passkey_stops(tokenizer, model_config)
     non_thinking = model_config.get("model_type") == "qwen3"
     engine = create_engine(args, max(args.prompt_lengths) + 32, tensor_parallel_size=tp,
                            worker_extension="check_tensor_parallel.TensorParallelReporter")
@@ -56,11 +56,12 @@ async def check(args):
                 print(f"TP_BEGIN {trial}", flush=True)
                 async for update in engine.generate({"prompt_token_ids": ids}, params, trial):
                     response = update
-                if response is None or not response.finished or len(response.outputs[0].token_ids) != 32:
+                if (response is None or not response.finished or len(response.outputs[0].token_ids) != 32
+                        or response.outputs[0].finish_reason != "length"):
                     raise RuntimeError(f"Incomplete request for {trial}")
                 output = response.outputs[0]
-                match = re.search(r"\d+", output.text)
-                rows.append({"key": key, "prompt_tokens": length, "correct": bool(match and match.group() == str(key)),
+                rows.append({"key": key, "prompt_tokens": length,
+                             **passkey_result(tokenizer, output.token_ids, stops, key),
                              "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
                              "token_ids": list(output.token_ids), "text": output.text})
                 print(f"TP_END {trial} {rows[-1]['correct']}", flush=True)
