@@ -119,9 +119,11 @@ def environment(method=None, overlay=None):
 def execute(spec, weights, output):
     import turboquant
     from benchmark_results import audit, summarize
+    from verify_runtime import verify_prompts
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
-        from run_validation import shutdown_issues
+        from compare_validation import PasskeyVerifier, load_result
+        from run_validation import benchmark_identity
     finally:
         sys.path.pop(0)
 
@@ -131,6 +133,9 @@ def execute(spec, weights, output):
     python = [sys.executable, "-B", "-u"]
     subprocess.run([*python, str(HERE / "verify_runtime.py"), "--dcu",
                     "--model", model, "--weights", str(weights)], env=environment(), check=True)
+    verifier = PasskeyVerifier(weights)
+    verify_prompts(model, weights, RUNTIME, verifier)
+    expected_build = benchmark_identity(weights, verifier.identity)
     inputs, generations, rows = {}, {}, {}
     with turboquant.overlay() as overlay:
         for job in spec["jobs"]:
@@ -142,11 +147,23 @@ def execute(spec, weights, output):
             with log.open("x", encoding="utf-8") as stream:
                 subprocess.run(cmd, env=environment(method, overlay), check=True,
                                stdout=stream, stderr=subprocess.STDOUT)
-            issues = shutdown_issues(log)
-            if issues:
-                raise RuntimeError(f"Engine shutdown failed for {tag} ({', '.join(issues)}). See {log}")
-            result = json.loads((output / f"{tag}.json").read_text(encoding="utf-8"))
-            row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations)
+            try:
+                result = load_result(output / f"{tag}.json", allow_legacy=False)
+                cfg = MODELS[model]
+                expected = dict(mode="fused" if method == "iq" else DTYPES.get(method, method),
+                                tensor_parallel_size=cfg.tp, prompt_lengths=[32640], decode_tokens=128,
+                                keys=KEYS[block[0]], repetitions=5, warmups_per_length=2,
+                                block_size=64, measure_memory_peaks=True, profile_trace=None)
+                if any(result["config"][k] != v for k, v in expected.items()):
+                    raise ValueError("Unexpected method or 32K request configuration")
+                if (result["build_sha256"] != expected_build or result.get("tokenizer_identity") != verifier.identity
+                        or any(result["versions"].get(k) != RUNTIME["environment"][k]
+                               for k in ("torch", "triton", "vllm", "vllm_hcu"))):
+                    raise ValueError("Unexpected benchmark build, tokenizer or runtime")
+                verifier.check(result)
+                row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations)
+            except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
+                raise RuntimeError(f"Invalid result for {tag}: {error}. See {log}") from error
             rows.setdefault(block, {})[method] = row
             print(f"  median E2E {row['median_e2e_s']:.6f} s", flush=True)
     summary = summarize(model, rows)

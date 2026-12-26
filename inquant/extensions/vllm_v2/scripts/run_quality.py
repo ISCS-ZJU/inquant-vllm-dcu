@@ -7,9 +7,9 @@ import sqlite3
 from time import perf_counter
 from uuid import uuid4
 
-from prepare_quality import digest, model_input_hashes, validate_prepared
+from prepare_quality import digest, quality_tokenizer, validate_prepared
 from run_validation import (add_mode_argument, configure_runtime, create_engine, method_label,
-                            runtime_versions, tensor_parallel_shape, validate_adaptive_k,
+                            require_mapped_tokens, runtime_versions, tensor_parallel_shape, validate_adaptive_k,
                             validate_rank_caches, validate_rank_probes, write_result)
 
 
@@ -44,6 +44,22 @@ def record_matches(record, case, slot):
             and all(type(token) is int and token >= 0 for token in output)
             and (record["finish_reason"] == "stop"
                  or record["finish_reason"] == "length" and len(output) == case["max_new_tokens"]))
+
+
+def checked_prediction(record, tokenizer, vocabulary):
+    """Reconstruct the scoring input, independently of the shard's saved text."""
+    ids = record["output_token_ids"]
+    require_mapped_tokens(ids, vocabulary)
+    decoded = tokenizer.decode(ids, skip_special_tokens=True)
+    saved = record["prediction"]
+    if saved != decoded:
+        # vLLM can buffer the last incomplete UTF-8 character at a length cap.
+        # Only tolerate a missing replacement character and its optional space.
+        if not (record["finish_reason"] == "length" and len(ids) == record["max_new_tokens"]
+                and isinstance(saved, str) and decoded.startswith(saved)
+                and decoded[len(saved):] in ("\ufffd", " \ufffd")):
+            raise ValueError(f"Prediction disagrees with output IDs at slot {record['slot']}")
+    return decoded
 
 
 def committed_slots(db, samples, start, stop):
@@ -207,7 +223,7 @@ def verified_prefix(args, header, shape, batches, records):
     return slot
 
 
-async def run(args, data, db, existing, receipt_key):
+async def run(args, data, db, existing, receipt_key, decoding):
     tp = args.tensor_parallel_size
     shape = tensor_parallel_shape(args.model, tp)
     header = json.loads(db.execute("SELECT value FROM metadata WHERE key = 'header'").fetchone()[0])
@@ -216,15 +232,17 @@ async def run(args, data, db, existing, receipt_key):
     # Old shard-level receipts have no verifiable slot coverage.
     batches = json.loads(saved[0]).get("execution_batches", []) if saved else []
     first = verified_prefix(args, header, shape, batches, existing)
+    for slot in range(args.start, first):
+        checked_prediction(existing[slot], *decoding)
     if first == args.stop:
         print(f"V2_QUALITY_RESUME {method_label(args.mode)} {first - args.start} already verified examples", flush=True)
     else:
-        await run_pending(args, data, db, header, shape, batches, first, receipt_key, saved)
+        await run_pending(args, data, db, header, shape, batches, first, receipt_key, saved, decoding)
     last = batches[-1]
     return {"execution_batches": batches, "ranks": last["ranks"], "cache_by_rank": last["cache_by_rank"]}
 
 
-async def run_pending(args, data, db, header, shape, batches, first, receipt_key, saved):
+async def run_pending(args, data, db, header, shape, batches, first, receipt_key, saved, decoding):
     tp = args.tensor_parallel_size
     extension = "check_tensor_parallel.TensorParallelReporter" if tp > 1 else None
     engine = create_engine(args, data["max_model_len"], tensor_parallel_size=tp, worker_extension=extension)
@@ -249,6 +267,7 @@ async def run_pending(args, data, db, header, shape, batches, first, receipt_key
                     raise RuntimeError("Another process is using the same shard")
                 for slot in range(start, stop):
                     row, previous = await generate(engine, args, data["samples"][slot], slot, previous)
+                    checked_prediction(row, *decoding)
                     rows.append(row)
                     db.execute("INSERT INTO records VALUES (?, ?, ?) "
                                "ON CONFLICT(slot) DO UPDATE SET id=excluded.id, row=excluded.row",
@@ -296,8 +315,7 @@ def main():
             or args.tensor_parallel_size < 1 or len(args.source_sha256) != 64
             or any(c not in "0123456789abcdef" for c in args.source_sha256)):
         cli.error("Use a valid shard range, source digest, tensor parallel size and per-rank budget")
-    if model_input_hashes(args.model) != data["model_input_sha256"]:
-        cli.error("The model's tokenization files or config changed")
+    decoding = quality_tokenizer(data, args.model)
     quality_settings(args)
     weights = args.weights_manifest.read_bytes()
     if not weights.strip():
@@ -312,7 +330,7 @@ def main():
     try:
         existing = committed_slots(db, samples, args.start, args.stop)
         configure_runtime(args)
-        receipt = asyncio.run(run(args, data, db, existing, "verified_receipt"))
+        receipt = asyncio.run(run(args, data, db, existing, "verified_receipt", decoding))
         records = committed_slots(db, samples, args.start, args.stop)
         if len(records) != args.stop - args.start:
             raise RuntimeError("Shard is incomplete")

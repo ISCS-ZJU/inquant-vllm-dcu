@@ -15,7 +15,31 @@ from time import perf_counter
 UNIFORM_MODES = ("uniform", "uniform-fused")
 FUSED_MODES = ("fused", "uniform-fused")
 INQUANT_DCU = "InQuant_DCU"
-PASSKEY_PROTOCOL = "exact-before-eos-v1"
+PASSKEY_PROTOCOL = "exact-before-eos-v2"
+LEGACY_PASSKEY_PROTOCOL = "exact-before-eos-v1"
+
+
+def tokenizer_identity(model, tokenizer):
+    """Record the files used for tokenization and the template actually selected by Transformers."""
+    model = Path(model)
+    names = ("config.json", "tokenizer_config.json", "tokenizer.json", "vocab.json", "merges.txt",
+             "added_tokens.json", "special_tokens_map.json", "chat_template.jinja")
+    files = {name: hashlib.sha256((model / name).read_bytes()).hexdigest()
+             for name in names if (model / name).is_file()}
+    template = tokenizer.get_chat_template() if tokenizer.chat_template else None
+    return dict(files=files, chat_template_sha256=hashlib.sha256(template.encode()).hexdigest() if template else None,
+                transformers=importlib.metadata.version("transformers"), tokenizers=importlib.metadata.version("tokenizers"))
+
+
+def token_vocabulary(tokenizer):
+    # The model vocabulary may include padding or holes. get_vocab also covers added tokens.
+    return frozenset(tokenizer.get_vocab().values())
+
+
+def require_mapped_tokens(ids, vocabulary):
+    for token in ids:
+        if type(token) is not int or token < 0 or token not in vocabulary:
+            raise ValueError(f"Unmapped token ID: {token!r}")
 
 
 def passkey_stops(tokenizer, model_config):
@@ -33,7 +57,8 @@ def passkey_stops(tokenizer, model_config):
     return sorted(stops)
 
 
-def passkey_result(tokenizer, tokens, stops, key):
+def passkey_result(tokenizer, tokens, stops, key, *, vocabulary=None):
+    require_mapped_tokens(tokens, token_vocabulary(tokenizer) if vocabulary is None else vocabulary)
     # Fixed-length timing deliberately continues after the model finishes.
     end = next((i for i, token in enumerate(tokens) if token in stops), len(tokens))
     answer = tokenizer.decode(tokens[:end], skip_special_tokens=False).strip()
@@ -178,26 +203,52 @@ def effective_bytes(report, mode, tokens):
                 active_page_capacity_bytes=active)
 
 
-def validate(report, args, *, check_execution=True, kv_heads=4):
+def validate_worker_mode(report, mode, *, check_execution=True, allow_legacy=False):
+    """Check one rank's actual layer dispatch and shared decode workspace."""
+    if mode not in ("bf16", "reference", "fused", *UNIFORM_MODES):
+        raise RuntimeError(f"Unsupported Worker mode: {mode}")
+    layers = report.get("layers") if isinstance(report, dict) else None
+    if not isinstance(layers, list) or not layers or any(not isinstance(row, dict) for row in layers):
+        raise RuntimeError("Missing Worker layer reports")
+    fused = mode in FUSED_MODES
+    workspace = report.get("decode_workspace_bytes")
+    if type(workspace) is not int or workspace < 0:
+        raise RuntimeError("Invalid Worker decode workspace size")
+    if not fused and workspace:
+        raise RuntimeError(f"Unexpected fused decode workspace in {mode} mode")
+    if fused and check_execution and not workspace:
+        raise RuntimeError("No fused decode workspace was used")
+
+    # Earlier reports have no decode_mode on any layer. Partial evidence is invalid.
+    legacy = allow_legacy and all("decode_mode" not in row for row in layers)
+    expected = "fused" if fused else "reference"
+    policies = ("uniform",) if mode in UNIFORM_MODES else ("min_error", "neighbors")
+    for row in layers:
+        if mode == "bf16":
+            if (row.get("dtype") != "torch.bfloat16" or not row.get("backend")
+                    or row["backend"] == "CUSTOM" or "decode_mode" in row):
+                raise RuntimeError(f"Missing native BF16 allocation: {row}")
+        elif (row.get("backend") != "CUSTOM" or row.get("dtype") != "torch.uint8"
+              or row.get("donor_policy") not in policies
+              or (not legacy and row.get("decode_mode") != expected)):
+            raise RuntimeError(f"Worker did not apply the requested decode mode {mode}: {row}")
+
+
+def validate(report, args, *, check_execution=True, kv_heads=4, allow_legacy=False):
     if not report["model_runner_v2"] or not report["layers"]:
         raise RuntimeError(f"Missing Model Runner V2 allocations: {report['runner']}")
     if not report["worker"].startswith("vllm_hcu."):
         raise RuntimeError(f"DCU validation must use the HCU Worker: {report['worker']}")
-    if check_execution and args.mode in FUSED_MODES and report["decode_workspace_bytes"] == 0:
-        raise RuntimeError("No fused decode workspace was used")
+    validate_worker_mode(report, args.mode, check_execution=check_execution, allow_legacy=allow_legacy)
+    if args.mode == "bf16":
+        return
+    from inquant.paged_kv.layout import PageLayout
+
     uniform = args.mode in UNIFORM_MODES
     value_group_size = getattr(args, "value_group_size", 64)
-    if args.mode != "bf16":
-        from inquant.paged_kv.layout import PageLayout
-
-        page_bytes = PageLayout(args.block_size, kv_heads, value_group_size=value_group_size).page_bytes
+    page_bytes = PageLayout(args.block_size, kv_heads, value_group_size=value_group_size).page_bytes
     for row in report["layers"]:
-        if args.mode == "bf16":
-            if row["dtype"] != "torch.bfloat16" or row["backend"] == "CUSTOM":
-                raise RuntimeError(f"Missing native BF16 allocation: {row}")
-        elif (row["dtype"] != "torch.uint8" or row["backend"] != "CUSTOM"
-              or row["shape"][1:] != [1, 1, row["page_bytes"]]
-              or row["page_bytes"] != page_bytes):
+        if row["shape"][1:] != [1, 1, row["page_bytes"]] or row["page_bytes"] != page_bytes:
             raise RuntimeError(f"Missing packed allocation: {row}")
         elif check_execution and (row["prefill_calls"] == 0 or row["decode_calls"] == 0):
             raise RuntimeError(f"Missing packed execution: {row}")
@@ -253,7 +304,7 @@ def validate_rank_probes(probes, size):
         raise RuntimeError(f"Unexpected device placement or collective result: {probes}")
 
 
-def validate_rank_caches(reports, args, shape, *, check_execution=True):
+def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_legacy=False):
     if len(reports) != args.tensor_parallel_size:
         raise RuntimeError(f"Expected {args.tensor_parallel_size} worker cache reports")
     kv_heads, head_dim, layers = shape
@@ -266,7 +317,7 @@ def validate_rank_caches(reports, args, shape, *, check_execution=True):
         page_bytes = PageLayout(args.block_size, kv_heads, head_dim,
                                 value_group_size=getattr(args, "value_group_size", 64)).page_bytes
     for report in reports:
-        validate(report, args, check_execution=check_execution, kv_heads=kv_heads)
+        validate(report, args, check_execution=check_execution, kv_heads=kv_heads, allow_legacy=allow_legacy)
         if (len(report["layers"]) != layers
                 or any(row["page_bytes"] != page_bytes for row in report["layers"])):
             raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
@@ -316,7 +367,7 @@ def shutdown_issues(log, *, result_sha256=None):
                 results.append(line.split(" ", 1)[1].strip())
                 if markers != ["begin", "client_complete", "end"]:
                     problems.add("result_before_shutdown")
-            if "[shutdown]" in line and "force killing remaining process" in line:
+            if "[shutdown]" in line and ("force killing remaining process" in line or "SIGKILL" in line):
                 problems.add("forced_worker_exit")
             if "Exception ignored in:" in line and "AsyncLLM.__del__" in line:
                 problems.add("async_llm_finalizer")
@@ -360,8 +411,11 @@ def runtime_versions():
     return versions
 
 
-def benchmark_identity(model):
+def benchmark_identity(model, identity=None):
     """Identify actual installed code when distinct builds share a version."""
+    if identity is None:
+        from transformers import AutoTokenizer
+        identity = tokenizer_identity(model, AutoTokenizer.from_pretrained(model, local_files_only=True))
     paths = {"run_validation.py": Path(__file__), "config.json": model / "config.json"}
     manifest = model / "inquant_download_manifest.json"
     if manifest.is_file():
@@ -374,6 +428,7 @@ def benchmark_identity(model):
         for source in root.rglob("*.py"):
             paths[f"{package}/{source.relative_to(root).as_posix()}"] = source
     digests = {key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in paths.items()}
+    digests["tokenizer"] = identity
     return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
 
 
@@ -390,9 +445,11 @@ async def benchmark(args):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
-    build_sha256 = benchmark_identity(args.model)
     audit_pages = os.getenv("INQUANT_V2_AUDIT_PAGES") == "1"
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    identity = tokenizer_identity(args.model, tokenizer)
+    build_sha256 = benchmark_identity(args.model, identity)
+    vocabulary = token_vocabulary(tokenizer)
     model_config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
     stops = passkey_stops(tokenizer, model_config)
     non_thinking = model_config.get("model_type") == "qwen3"
@@ -441,6 +498,7 @@ async def benchmark(args):
             print(f"REQUEST_END {trial}", flush=True)
         if len(generated) != args.decode_tokens or first is None or finish_reason != "length":
             raise RuntimeError(f"Unexpected output length for {trial}")
+        verdict = passkey_result(tokenizer, generated, stops, key, vocabulary=vocabulary)
         text = tokenizer.decode(generated, skip_special_tokens=True)
         count = len(generated)
         elapsed = last - start
@@ -448,7 +506,7 @@ async def benchmark(args):
             "trial": trial, "prompt_tokens": length,
             "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
             "output_tokens": count, "output_token_ids": generated, "text": text,
-            "passkey": key, **passkey_result(tokenizer, generated, stops, key),
+            "passkey": key, **verdict,
             "ttft_s": first - start, "mean_decode_s": (last - first) / (count - 1),
             "e2e_s": elapsed, "finish_reason": finish_reason, "output_tokens_per_s": count / elapsed,
         }
@@ -509,7 +567,7 @@ async def benchmark(args):
     finally:
         engine.shutdown()
     result = dict(config={**vars(args), "audit_pages": audit_pages}, versions=runtime_versions(),
-                  passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=stops,
+                  passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=stops, tokenizer_identity=identity,
                   requests=results, max_model_len=max_len,
                   build_sha256=build_sha256, warmup_requests=warmups,
                   fixed_output_length=True, ignore_eos=True,

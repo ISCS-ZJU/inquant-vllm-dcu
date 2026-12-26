@@ -11,17 +11,42 @@ import pytest
 from inquant.evaluation import GSM8K_GRADER, fingerprint
 
 
+QUESTIONS = [dict(id=str(i), question=f"Example {i}", answer="3") for i in range(3)]
+
+
+def decoding():
+    vocab = {1: r"\boxed{3}", 2: "", 18: "3", 151645: ""}
+
+    def decode(ids, *, skip_special_tokens):
+        assert skip_special_tokens
+        return "".join(vocab.get(i, "") for i in ids)
+
+    return SimpleNamespace(decode=decode), frozenset(vocab)
+
+
 @pytest.fixture(autouse=True)
 def scripts(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import compare_quality
+    import prepare_quality
+
+    monkeypatch.setitem(prepare_quality.EXPECTED_SIZES, "gsm8k", len(QUESTIONS))
+    monkeypatch.setitem(prepare_quality.MATH_INVENTORY, "gsm8k", fingerprint(list(map(fingerprint, QUESTIONS))))
+    monkeypatch.setattr(prepare_quality, "MATH_OUTPUT_LIMIT", 8)
+    monkeypatch.setattr(compare_quality, "quality_tokenizer", lambda data, model: decoding())
 
 
 def cases(*lengths):
+    from prepare_quality import math_source
+
     rows = []
     for i, length in enumerate(lengths):
         ids = [i + 1] * length
-        rows.append(dict(id=str(i), input_ids=ids, prompt_sha256=fingerprint(ids), answer="3", max_new_tokens=8))
-    return dict(model="fixture", dataset="gsm8k", max_model_len=128, full_math_test_split=False, samples=rows)
+        rows.append(dict(**QUESTIONS[i], input_ids=ids, prompt_sha256=fingerprint(ids), max_new_tokens=8))
+    source = math_source("gsm8k")
+    source["unselected_sha256"] = list(map(fingerprint, QUESTIONS[len(rows):]))
+    return dict(model="fixture", dataset="gsm8k", max_model_len=128, source=source,
+                full_math_test_split=len(rows) == len(QUESTIONS), samples=rows)
 
 
 def prediction(sample, slot, mode, tp=1):
@@ -37,7 +62,7 @@ def prediction(sample, slot, mode, tp=1):
 def cache(mode, requests, sealed, decode):
     layer = dict(name="layer0", page_bytes=32768, backend="FLASH_ATTN", dtype="torch.bfloat16")
     if mode != "bf16":
-        layer.update(page_bytes=7488, backend="CUSTOM", dtype="torch.uint8", shape=[10, 1, 1, 7488],
+        layer.update(page_bytes=7488, backend="CUSTOM", decode_mode=mode, dtype="torch.uint8", shape=[10, 1, 1, 7488],
                      prefill_calls=requests, decode_calls=decode, donor_policy="min_error", borrow_pairs="adaptive",
                      value_backend="triton", adaptive_k_writer="triton", seal_batch_pages=128)
         if sealed:
@@ -82,7 +107,10 @@ def checkpoint(monkeypatch, tmp_path):
         if slot == log.fail:
             raise RuntimeError("interrupted during generation")
         engine.calls += 1
-        return prediction(case, slot, args.mode), previous
+        row = prediction(case, slot, args.mode)
+        if log.fail == "text":
+            row["prediction"] = "4"
+        return row, previous
 
     monkeypatch.setattr(rq, "create_engine", lambda *a, **kw: Engine())
     monkeypatch.setattr(rq, "generate", generate)
@@ -91,7 +119,7 @@ def checkpoint(monkeypatch, tmp_path):
     def run(failure=None):
         log.fail = failure
         existing = rq.committed_slots(db, data["samples"], 0, 3)
-        return asyncio.run(rq.run(args, data, db, existing, "verified_receipt"))
+        return asyncio.run(rq.run(args, data, db, existing, "verified_receipt", decoding()))
 
     with closing(rq.open_shard(tmp_path / "test.db", {"mode": "fused"})) as db:
         yield run, db, log, data
@@ -106,6 +134,25 @@ def test_failed_final_check_cannot_certify_old_responses(checkpoint, failure):
     assert db.execute("SELECT value FROM metadata WHERE key = 'verified_receipt'").fetchone() is None
     run()
     assert log.generated == [0, 1, 2, 0, 1, 2]
+
+
+def test_inconsistent_generation_cannot_be_committed_or_resumed(checkpoint):
+    from run_quality import batch_digest
+
+    run, db, _, _ = checkpoint
+    with pytest.raises(ValueError, match="Prediction"):
+        run("text")
+    assert db.execute("SELECT count(*) FROM records").fetchone() == (0,)
+    receipt = run()
+    rows = [json.loads(r[0]) for r in db.execute("SELECT row FROM records ORDER BY slot")]
+    rows[0]["prediction"] = "4"
+    batch, = receipt["execution_batches"]
+    batch["sha256"] = batch_digest({"mode": "fused"}, batch, rows)
+    with db:
+        db.execute("UPDATE records SET row=? WHERE slot=0", (json.dumps(rows[0]),))
+        db.execute("UPDATE metadata SET value=? WHERE key='verified_receipt'", (json.dumps(receipt),))
+    with pytest.raises(ValueError, match="Prediction"):
+        run()
 
 
 def test_only_verified_batches_survive_resume(checkpoint, monkeypatch):
@@ -174,7 +221,70 @@ def test_quality_pair_reports_requests_without_compressed_history(length):
     report = compare(payload, [exported(arm(payload, "bf16"))], [exported(arm(payload, "fused"))], False, 0)
     assert report["grading"] == GSM8K_GRADER
     assert report["execution_verified"] and report["complete_prepared_coverage"]
+    assert report["diagnostic_partial"] and not report["whole_math_test_split"]
     assert report["cases_without_history_reads"] == int(length < 64)
+
+
+@pytest.mark.parametrize("mode", ["bf16", "fused"])
+@pytest.mark.parametrize("defect", ["text", "unmapped"])
+def test_rehashed_shards_require_mapped_tokens_and_matching_text(mode, defect):
+    from compare_quality import compare
+
+    payload = json.dumps(cases(65)).encode()
+    arms = {name: arm(payload, name) for name in ("bf16", "fused")}
+    for item in arms.values():
+        item["records"][0].update(output_token_ids=[18, 151645], prediction="3")
+    row = arms[mode]["records"][0]
+    if defect == "text":
+        row["prediction"] = "4"
+    else:
+        row["output_token_ids"] = [18, 151665]
+    with pytest.raises(ValueError, match="Prediction|Unmapped"):
+        compare(payload, [exported(arms["bf16"])], [exported(arms["fused"])], False, 0)
+
+
+@pytest.mark.parametrize("defect", ["flag", "source", "order", "id", "answer", "question", "suffix"])
+def test_frozen_math_requires_the_official_inventory(defect):
+    from prepare_quality import validate_prepared
+
+    data = cases(65, 65)
+    assert not validate_prepared(data)
+    if defect == "flag":
+        data["full_math_test_split"] = True
+    elif defect == "source":
+        data["source"]["raw_sha256"] = "0" * 64
+    elif defect == "order":
+        data["samples"].reverse()
+    elif defect == "suffix":
+        data["source"]["unselected_sha256"][0] = "0" * 64
+    else:
+        data["samples"][1][defect] = "changed"
+    with pytest.raises(ValueError):
+        validate_prepared(data)
+
+
+def test_whole_math_requires_all_verified_cases():
+    from compare_quality import compare
+
+    payload = json.dumps(cases(65, 65, 65)).encode()
+    for n in (1, 3):
+        a, b = (exported(arm(payload, mode, stop=n)) for mode in ("bf16", "fused"))
+        scores = compare(payload, [a], [b], True, 0)
+        assert scores["whole_math_test_split"] == (n == 3)
+        assert scores["diagnostic_partial"] == (n == 1)
+
+
+@pytest.mark.parametrize("suffix", ["\ufffd", " \ufffd"])
+def test_only_incomplete_last_character_at_the_token_cap_is_tolerated(suffix):
+    from run_quality import checked_prediction
+
+    tokenizer, vocab = decoding()
+    tokenizer.decode = lambda ids, **kwargs: "3" + suffix
+    row = dict(slot=0, output_token_ids=[18, 1], prediction="3", finish_reason="length", max_new_tokens=2)
+    assert checked_prediction(row, tokenizer, vocab) == "3" + suffix
+    for override in (dict(finish_reason="stop"), dict(max_new_tokens=3), dict(prediction="4")):
+        with pytest.raises(ValueError, match="Prediction"):
+            checked_prediction({**row, **override}, tokenizer, vocab)
 
 
 @pytest.mark.parametrize("length", [4, 65])

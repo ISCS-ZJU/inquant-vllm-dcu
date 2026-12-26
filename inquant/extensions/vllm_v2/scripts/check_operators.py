@@ -1,7 +1,5 @@
 """Verify K4/V2 donor selection, direct writes and fused decode on the installed GPU."""
-import argparse
 import json
-from pathlib import Path
 
 import torch
 import triton
@@ -10,7 +8,7 @@ from triton.compiler.errors import CompilationError
 from inquant.paged_kv.kernels import paged_decode
 from inquant.paged_kv.layout import PageLayout, pack_pages, pack_pages_into, unpack_pages_reference
 from inquant.triton_attention import SharedDecodeWorkspace
-from dcu_check_result import checks_passed, record_check
+from dcu_check_result import checks_passed, operator_arguments, operator_coverage, record_check
 
 
 ATOL = 0.018
@@ -244,14 +242,7 @@ def probe_long_decode(tiles, checks, *, value_group_size=64):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--block-sizes", type=int, choices=[64, 128, 256], nargs="+", default=[64, 128, 256])
-    parser.add_argument("--tiles", type=int, choices=[16, 32, 64], nargs="+", default=[16, 32, 64])
-    parser.add_argument("--value-group-size", type=int, choices=(32, 64), default=64)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--check-cancellation", action="store_true",
-                        help="Also gate two uncompressed cancellation cases against FP32 at block size 64")
-    args = parser.parse_args()
+    args = operator_arguments()
 
     checks = []
     runtime = {"torch": torch.__version__, "cuda": torch.version.cuda,
@@ -272,9 +263,12 @@ def main():
                 for tile in args.tiles:
                     with record(checks, "bf16_cancellation", block=64, tokens=tokens, tile=tile) as row:
                         probe_cancellation(tokens, tile, args.value_group_size, row)
-    passed = checks_passed(checks)
+    issues = operator_coverage(checks, args)
+    passed = checks_passed(checks) and not issues
     result = {"runtime": runtime, "atol": ATOL, "rtol": RTOL, "value_group_size": args.value_group_size,
               "passed": passed, "checks": checks}
+    if issues:
+        result["coverage_errors"] = issues
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     for row in checks:

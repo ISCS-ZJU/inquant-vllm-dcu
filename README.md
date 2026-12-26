@@ -25,6 +25,8 @@ python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 
 这些命令检查海光 Worker 的缓存页分配与回收、Triton 写页、融合解码和 V 量化。多卡部署还可运行[双卡和四卡张量并行检查](inquant/extensions/vllm_v2/scripts/check_tensor_parallel.py)或[组合检查](inquant/extensions/vllm_v2/scripts/run_dcu_audit.py)。
 
+组合检查按本次选择的页大小、解码分块和输入用例核对算子报告。缺项、重复项、未知项或必测项失败都会导致检查失败。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，请保证两者的设备列表及顺序一致。
+
 排查页表问题时，可设置 `INQUANT_V2_AUDIT_PAGES=1`，检查活动页是否重复、越界或改变已封存页的映射。该检查会触发设备同步，正式计时请关闭。组合检查的 benchmark 阶段按 Qwen2.5-7B-Instruct 单卡配置，每卡 KV 池为 3 GiB，每次生成 32 个 token，每种输入长度计时 2 次。其他模型请按下文设置各自的 KV 池预算。张量并行检查每卡预留 512 MiB，两个 32B 模型用双卡检查 BF16 时，请指定 `--prompt-lengths 3967`，以容纳额外生成的 32 个 token。复测表中 32K 结果请使用下方相应的命令。
 
 口令测试保留定长输出，判答只取首个结束符之前的文本，去除首尾空白后须与口令完全相同。若没有结束符，则检查整段输出。预热、计时或性能分析请求答错时，脚本保留 JSON 并以非零状态退出。组合检查先比较 BF16、reference 和 InQuant_DCU 三组，再单独运行 uniform 消融。默认情况下 uniform 答错也会导致失败。仅作诊断时可给 `run_dcu_audit.py` 加 `--uniform-diagnostic`，单跑 uniform 或 uniform-fused 可给 `run_validation.py` 加 `--diagnostic-only`。诊断结果不参与正式比较。
@@ -33,7 +35,7 @@ python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 
 离线引擎默认最多等待 60 秒让工作进程退出，显式传入的超时值优先。这个上限仅用于进程清理，保持原有的请求排空策略。关闭调用成功返回后，析构函数再次调用关闭方法不会重复释放资源。组合检查和 TurboQuant 32K 启动脚本还会在子进程退出后核对完整日志。缺少关闭起止标记或 `MPClient: complete`、出现强制终止或 `AsyncLLM` 析构异常时，即使子进程返回 0 也会判定失败。
 
-单独运行时，请等生成进程正常退出，再运行 `compare_validation.py`。每个 JSON 文件都要有同目录、同名的 `.log` 文件，包含标准输出和标准错误。比较脚本核对退出标记和 JSON 文件的 SHA-256，并用本地分词器重新判答。若模型目录已移动，可传入 `--model` 指定同一检查点的新路径。
+单独运行时，请等生成进程正常退出，再运行 `compare_validation.py`。每个 JSON 文件都要有同目录、同名的 `.log` 文件，包含标准输出和标准错误。比较脚本核对退出标记、JSON 文件的 SHA-256 和各卡 Worker 上报的解码模式与工作区大小。脚本还会用本地分词器重建输入，检查整段输出的每个 token ID 是否有对应词条，并按上述口令规则重新判答。若模型目录已移动，可传入 `--model` 指定同一检查点的新路径。
 
 CPU 回归测试覆盖参考计算、参数和数据校验。无加速卡时，依赖设备的用例会跳过。Linux CI 另用 `inquant[triton-check]` 离线编译 Triton 内核并通过 CPU 解释器测试归约。海光内核的编译和执行仍需在配套环境中验证。
 
@@ -97,7 +99,7 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py \
 
 [实验设置与指标说明](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md)列出各项测试的输入、对照方法及统计范围。
 
-- **精度评测**使用固定的题目和分词器。生成基准测试输入前请安装 `inquant[benchmarks]`。先[生成 RULER 输入](inquant/scripts/prepare_benchmarks.py)，再[准备评测数据](inquant/extensions/vllm_v2/scripts/prepare_quality.py)。分别对 BF16 和 InQuant_DCU [执行评测](inquant/extensions/vllm_v2/scripts/run_quality.py)后，将结果[按题号配对](inquant/extensions/vllm_v2/scripts/compare_quality.py)。MATH-500 使用 `math-verify==0.8.0` 判分。
+- **精度评测**使用固定的题目和分词器。生成基准测试输入前请安装 `inquant[benchmarks]`。先[生成 RULER 输入](inquant/scripts/prepare_benchmarks.py)，再[准备评测数据](inquant/extensions/vllm_v2/scripts/prepare_quality.py)。分别对 BF16 和 InQuant_DCU [执行评测](inquant/extensions/vllm_v2/scripts/run_quality.py)后，将结果[按题号配对](inquant/extensions/vllm_v2/scripts/compare_quality.py)。配对时需要用同一分词器从输出 token 还原答案。若模型目录已移动，请给 `compare_quality.py` 传入 `--model` 指定新路径。MATH-500 使用 `math-verify==0.8.0` 判分。
 - **SnapKV 空间测试**需要安装 `inquant[hf,press]`。在海光环境中运行 [run_eval.py](inquant/scripts/run_eval.py)，设置 `--compression-ratio 0.5`，用相同的 32K 请求比较有效 KV 占用。
 - **LongBench** 的[逐题结果](inquant/extensions/vllm_v2/evidence/EVIDENCE.md#longbench)涵盖 Qwen3-8B、Qwen3-14B 和 Qwen3-32B，每款模型各测 16 道 Qasper 和 16 道 MuSiQue 题目。[run_longqa.py](inquant/extensions/vllm_v2/scripts/run_longqa.py) 的 `prepare` 和 `summary` 用于独立的 NarrativeQA 与 Qasper 测试。
 

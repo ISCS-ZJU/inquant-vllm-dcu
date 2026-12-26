@@ -80,6 +80,20 @@ def verify_dcu(config):
     print("DCU software and backend files match. Visible device:", props.name, arch)
 
 
+def verify_prompts(model, weights, runtime, verifier):
+    """Check the effective template and each passkey against the frozen 32K inputs."""
+    family = "qwen3" if model.startswith("Qwen3-") else "qwen2"
+    if verifier.config["model_type"] != family:
+        raise ValueError(f"Wrong model family for {model}")
+    if family == "qwen3":
+        embedded = json.loads((weights / "tokenizer_config.json").read_bytes())["chat_template"]
+        if verifier.tokenizer.get_chat_template() != embedded:
+            raise ValueError("Effective chat template differs from the frozen Qwen3 template")
+    for key, digest in runtime["prompt_sha256"][family].items():
+        if verifier.prompt_hash(32640, int(key)) != digest:
+            raise ValueError(f"Frozen prompt mismatch for {model}, passkey {key}")
+
+
 def main():
     cfg = json.loads((HERE / "runtime.json").read_text(encoding="utf8"))
     cli = argparse.ArgumentParser(description=__doc__)
@@ -101,6 +115,9 @@ def main():
                 if Path(name).name != name:
                     raise ValueError(f"Expected a checkpoint filename, got {name!r}")
                 check_file(args.weights / name, expected)
+            sys.path.insert(0, str(EXTENSION / "scripts"))
+            from compare_validation import PasskeyVerifier
+            verify_prompts(model, args.weights, cfg, PasskeyVerifier(args.weights))
             print(f"Matched {len(lines)} checkpoint files for {model}")
     if args.dcu:
         verify_dcu(cfg)

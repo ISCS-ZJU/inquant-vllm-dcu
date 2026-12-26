@@ -16,7 +16,11 @@ GSM8K 的四种方法共用[判分规则](../../src/inquant/evaluation.py)（`gs
 
 复测 BF16 与 InQuant_DCU 的精度时，Qwen2.5-7B 用 TP1，Qwen2.5-72B 用 TP4。Qwen3-8B 在 GSM8K 用 TP2，在 MATH-500 与 RULER 用 TP1。其余模型用 TP2。TP 指张量并行度。
 
-[精度评测脚本](scripts/run_quality.py)每批最多处理 64 题，核对请求、各卡的缓存和执行计数后，将结果与验证记录一并写入 SQLite。续跑时只跳过已验证的连续批次，未完成验证的批次会重新执行。[配对脚本](scripts/compare_quality.py)默认要求覆盖全部输入，`--allow-partial` 用于诊断，只放宽题目覆盖率要求。
+[精度评测脚本](scripts/run_quality.py)每批最多处理 64 题，核对请求、各卡的缓存和执行计数后，将结果与验证记录一并写入 SQLite。续跑时只跳过已验证的连续批次，未完成验证的批次会重新执行。
+
+[配对脚本](scripts/compare_quality.py)用评测时的分词器重建输入和回答，按输出 token 还原的文本评分。保存的回答必须与还原结果一致。只有当输出达到长度上限时，才允许保存的文本缺少末尾的 UTF-8 替换字符（U+FFFD）及其前的一个可选空格。
+
+GSM8K 和 MATH-500 分别按官方测试集的 1,319 题和 500 题核对题目内容、顺序与数量。配对默认要求两组覆盖全部输入。制备时用 `--limit` 选取的子集，或用 `--allow-partial` 比较的未完整覆盖结果，仅供诊断。
 
 ## BF16 与 InQuant_DCU 配对结果
 

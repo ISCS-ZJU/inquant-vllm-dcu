@@ -40,7 +40,7 @@ def check_launch(report, cfg, method):
 def check_request(item, key, method, inputs, generations):
     digest = item["prompt_sha256"]
     ids = item["output_token_ids"]
-    if (not item["correct"] or item["passkey"] != key or item["prompt_tokens"] != 32640
+    if (item["correct"] is not True or item["passkey"] != key or item["prompt_tokens"] != 32640
             or item["output_tokens"] != 128 or len(ids) != 128
             or not re.fullmatch("[0-9a-f]{64}", digest) or inputs.setdefault(key, digest) != digest):
         raise ValueError(f"Input mismatch, failed passkey retrieval or wrong token count for {key}")
@@ -52,7 +52,8 @@ def check_request(item, key, method, inputs, generations):
             or not all(math.isfinite(t) and t > 0 for t in times)
             or not all(x < y for x, y in zip(times, times[1:]))
             or times[0] != item["ttft_s"] or times[-1] != item["e2e_s"]
-            or not math.isclose(item["mean_decode_s"], (times[-1] - times[0]) / 127)):
+            or not math.isclose(item["mean_decode_s"], (times[-1] - times[0]) / 127)
+            or not math.isclose(item["output_tokens_per_s"], 128 / times[-1])):
         raise ValueError(f"Invalid stream timing for {method}, key={key}")
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from inquant.benchmarks import RULER_REVISION, RULER_TASKS, tokenizer_fingerprint
 from inquant.evaluation import EXPECTED_SIZES, fingerprint, gsm_number
 
-from run_validation import write_result
+from run_validation import require_mapped_tokens, token_vocabulary, tokenizer_identity, write_result
 
 
 MATH_SOURCES = {
@@ -19,6 +19,12 @@ MATH_SOURCES = {
 MATH_PROMPT_SUFFIX = r"Solve the problem. Explain the key steps briefly, then put your final answer in \boxed{...}."
 MATH_SEED = 741
 MATH_OUTPUT_LIMIT = 2048
+# fingerprint([fingerprint(case) for case in select_math(dataset, official_bytes)[0]])
+# covers the ordered IDs, questions and targets independently of the prepared file.
+MATH_INVENTORY = {
+    "gsm8k": "906a929e0c13f724d78b29711168ae25213bf11c77e26ad9ba70e7ec08465459",
+    "math500": "7204323a82a229cae4801df3c5759adee3ab26943a44ebcdbb5a080c48c4e726",
+}
 MODEL_INPUT_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 OPTIONAL_TOKENIZER_FILES = ("vocab.json", "merges.txt")
 
@@ -36,10 +42,17 @@ def jsonl(payload):
     return [json.loads(line) for line in payload.decode("utf-8").splitlines() if line.strip()]
 
 
-def select_math(dataset, payload, limit=None):
+def math_source(dataset):
     revision, expected_hash = MATH_SOURCES[dataset]
+    return {"revision": revision, "raw_sha256": expected_hash, "split": "test",
+            "official_rows": EXPECTED_SIZES[dataset], "selection_seed": MATH_SEED,
+            "prompt_suffix": MATH_PROMPT_SUFFIX}
+
+
+def select_math(dataset, payload, limit=None):
+    source = math_source(dataset)
     rows = jsonl(payload)
-    if digest(payload) != expected_hash or len(rows) != EXPECTED_SIZES[dataset]:
+    if digest(payload) != source["raw_sha256"] or len(rows) != source["official_rows"]:
         raise ValueError(f"Unexpected official {dataset} test split")
     if limit is not None and not 0 < limit <= len(rows):
         raise ValueError("Diagnostic sample count is outside the official split")
@@ -57,22 +70,29 @@ def select_math(dataset, payload, limit=None):
     if len({row["id"] for row in cases}) != len(cases):
         raise ValueError("Duplicate math case IDs")
     order = lambda row: digest(f"{MATH_SEED}/{dataset}/{row['id']}".encode())
-    source = {"revision": revision, "raw_sha256": expected_hash, "split": "test", "official_rows": len(cases),
-              "selection_seed": MATH_SEED, "prompt_suffix": MATH_PROMPT_SUFFIX}
-    return sorted(cases, key=order)[:limit], source
+    cases.sort(key=order)
+    if limit is not None and limit < len(cases):
+        # Keep the remainder's fingerprints so a diagnostic prefix can be
+        # checked against the same full inventory without the raw split.
+        source["unselected_sha256"] = [fingerprint(case) for case in cases[limit:]]
+    return cases[:limit], source
+
+
+def math_input_ids(tokenizer, model_type, question):
+    content = question + "\n\n" + MATH_PROMPT_SUFFIX
+    options = {"enable_thinking": False} if model_type == "qwen3" else {}
+    prompt = tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False,
+                                           add_generation_prompt=True, **options)
+    if model_type == "qwen3" and not prompt.endswith("<think>\n\n</think>\n\n"):
+        raise ValueError("Expected the locked non-thinking Qwen3 prompt")
+    return tokenizer.encode(prompt, add_special_tokens=False)
 
 
 def prepare_math(dataset, payload, tokenizer, model_type, limit):
     cases, source = select_math(dataset, payload, limit)
     samples = []
     for case in cases:
-        content = case["question"] + "\n\n" + MATH_PROMPT_SUFFIX
-        options = {"enable_thinking": False} if model_type == "qwen3" else {}
-        prompt = tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False,
-                                               add_generation_prompt=True, **options)
-        if model_type == "qwen3" and not prompt.endswith("<think>\n\n</think>\n\n"):
-            raise ValueError("Expected the locked non-thinking Qwen3 prompt")
-        ids = tokenizer.encode(prompt, add_special_tokens=False)
+        ids = math_input_ids(tokenizer, model_type, case["question"])
         samples.append({**case, "input_ids": ids, "max_new_tokens": MATH_OUTPUT_LIMIT})
     return samples, source, len(samples) == source["official_rows"]
 
@@ -110,6 +130,20 @@ def validate_prepared(prepared):
     if (dataset not in (*MATH_SOURCES, "ruler_v1") or not samples or type(max_len) is not int or max_len < 2
             or len({row["id"] for row in samples}) != len(samples)):
         raise ValueError("Invalid frozen case inventory")
+    full = dataset in MATH_SOURCES and len(samples) == EXPECTED_SIZES[dataset]
+    if prepared.get("full_math_test_split") is not full:
+        raise ValueError("Incorrect full math test split flag")
+    if dataset in MATH_SOURCES:
+        source = dict(prepared.get("source", {}))
+        remaining = source.pop("unselected_sha256", [])
+        fields = ("id", "question", "answer") + (("subject", "level") if dataset == "math500" else ())
+        if (source != math_source(dataset) or not isinstance(remaining, list)
+                or len(samples) + len(remaining) != EXPECTED_SIZES[dataset]
+                or any(row.get("max_new_tokens") != MATH_OUTPUT_LIMIT for row in samples)):
+            raise ValueError(f"Unexpected {dataset} source, coverage or generation budget")
+        identities = [fingerprint({key: row.get(key) for key in fields}) for row in samples]
+        if fingerprint(identities + remaining) != MATH_INVENTORY[dataset]:
+            raise ValueError(f"Unexpected {dataset} case IDs, order, questions or targets")
     for row in samples:
         ids = row["input_ids"]
         cap = row["max_new_tokens"]
@@ -117,6 +151,36 @@ def validate_prepared(prepared):
                 or type(cap) is not int or cap < 1 or len(ids) + cap > min(max_len, row.get("context_budget", max_len))
                 or row["prompt_sha256"] != fingerprint(ids)):
             raise ValueError(f"Invalid frozen prompt or context budget: {row['id']}")
+    return full
+
+
+def quality_tokenizer(prepared, model=None):
+    """Check the checkpoint and replay prepared prompts without loading model weights."""
+    from transformers import AutoTokenizer
+
+    model = Path(model or prepared.get("model_path") or prepared["model"])
+    if not model.is_dir():
+        raise ValueError("Specify --model pointing to the prepared checkpoint's tokenizer files")
+    if model_input_hashes(model) != prepared["model_input_sha256"]:
+        raise ValueError("The model's tokenization files or config changed")
+    model_type = json.loads((model / "config.json").read_bytes())["model_type"]
+    if (model_type not in ("qwen2", "qwen3") or prepared["model_type"] != model_type
+            or prepared.get("temperature") != 0 or prepared.get("enable_thinking") is not False):
+        raise ValueError("Unexpected quality model or generation settings")
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True, trust_remote_code=False)
+    identity = tokenizer_identity(model, tokenizer)
+    recorded = prepared.get("tokenizer_identity")
+    if recorded is not None and any(recorded[k] != identity[k] for k in ("files", "chat_template_sha256")):
+        raise ValueError("The prepared tokenizer or active chat template changed")
+    if prepared["dataset"] == "ruler_v1" and prepared["source"]["tokenizer_fingerprint"] != tokenizer_fingerprint(tokenizer):
+        raise ValueError("Unexpected RULER tokenizer")
+    vocabulary = token_vocabulary(tokenizer)
+    for row in prepared["samples"]:
+        require_mapped_tokens(row["input_ids"], vocabulary)
+        if (prepared["dataset"] in MATH_SOURCES
+                and math_input_ids(tokenizer, model_type, row["question"]) != row["input_ids"]):
+            raise ValueError(f"Prepared math prompt differs from checkpoint replay: {row['id']}")
+    return tokenizer, vocabulary
 
 
 def main():
@@ -139,7 +203,7 @@ def main():
     model_type = json.loads((args.model / "config.json").read_bytes())["model_type"]
     if model_type not in ("qwen2", "qwen3"):
         parser.error("Use a supported dense Qwen2 or Qwen3 checkpoint")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
     if args.dataset == "ruler_v1":
         samples, source, full_math = prepare_ruler(args.data, tokenizer, model_type)
         max_len = max(source["context_budgets"])
@@ -149,6 +213,7 @@ def main():
     for row in samples:
         row["prompt_sha256"] = fingerprint(row["input_ids"])
     prepared = {"schema": 1, "dataset": args.dataset, "model": args.model_id or args.model.name,
+                "model_path": str(args.model.resolve()), "tokenizer_identity": tokenizer_identity(args.model, tokenizer),
                 "model_type": model_type, "model_input_sha256": hashes, "source": source,
                 "max_model_len": max_len if args.max_model_len is None else args.max_model_len,
                 "temperature": 0, "enable_thinking": False, "full_math_test_split": full_math, "samples": samples}

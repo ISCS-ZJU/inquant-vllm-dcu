@@ -9,7 +9,7 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from dcu_check_result import checks_passed
+from dcu_check_result import checks_passed, operator_arguments, operator_coverage
 from run_validation import INQUANT_DCU, shutdown_issues
 
 
@@ -65,7 +65,14 @@ def plan(phase, model, run_dir, *, uniform_diagnostic=False):
     return [Step("pip-freeze", (sys.executable, "-m", "pip", "freeze"), "pip-freeze.txt"), *selected]
 
 
-def operator_status(path):
+def operator_status(path, argv=()):
+    # Use the command we launched. A truncated report cannot redefine its own coverage.
+    try:
+        args = operator_arguments(argv or ["--output", str(path)])
+    except SystemExit as error:
+        raise ValueError("Invalid operator command") from error
+    if args.output != path:
+        raise ValueError("Operator report path differs from the requested output")
     report = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(report, dict) or not isinstance(report.get("checks"), list) or not report["checks"]:
         raise ValueError("Expected a nonempty checks list in the operator report")
@@ -78,7 +85,16 @@ def operator_status(path):
         if not row["passed"]:
             failures.append({"check": row["check"], "required": row["required"],
                              "error_kind": row.get("error_kind", "unclassified")})
-    return report.get("passed") is True and checks_passed(report["checks"]), failures
+    if report.get("passed") is not True or not checks_passed(report["checks"]):
+        return False, failures
+    issues = operator_coverage(report["checks"], args)
+    group = report.get("value_group_size")
+    if type(group) is not int or group != args.value_group_size:
+        issues.append({"issue": "value_group_size", "expected": args.value_group_size, "actual": group})
+    if issues:
+        failures.append({"check": "operator_coverage", "required": True,
+                         "error_kind": "invalid_coverage", "issues": issues})
+    return not issues, failures
 
 
 def execute(steps, run_dir, env):
@@ -104,7 +120,7 @@ def execute(steps, run_dir, env):
         details = {}
         if step.name == "operators":
             try:
-                passed, details["failures"] = operator_status(run_dir / "operators.json")
+                passed, details["failures"] = operator_status(run_dir / "operators.json", step.command[2:])
                 if not passed:
                     details["operator_report_error"] = "Operator report failed"
             except (OSError, ValueError) as error:
@@ -155,7 +171,16 @@ def main():
         parser.error("This phase requires --model pointing to the local Qwen checkpoint directory")
 
     env = os.environ.copy()
-    env.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    hip = env.get("HIP_VISIBLE_DEVICES")
+    cuda = env.get("CUDA_VISIBLE_DEVICES")
+    if hip is not None and cuda is not None and hip != cuda:
+        parser.error("HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES must match when both are set")
+    if hip is not None:
+        env["CUDA_VISIBLE_DEVICES"] = hip
+    elif cuda is not None:
+        env["HIP_VISIBLE_DEVICES"] = cuda
+    elif "ROCR_VISIBLE_DEVICES" not in env:
+        env["CUDA_VISIBLE_DEVICES"] = "0"
     env.setdefault("VLLM_PLUGINS", "hcu,hcu_model,hcu_ops,inquant_v2")
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     env["VLLM_LOGGING_LEVEL"] = "INFO"

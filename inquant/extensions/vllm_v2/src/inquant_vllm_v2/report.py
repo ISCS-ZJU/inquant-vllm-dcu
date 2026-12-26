@@ -102,6 +102,7 @@ class MemoryReporter:
                                                   state.dense.numel() * state.dense.element_size()),
                         prefill_calls=state.prefill_calls, decode_calls=state.decode_calls,
                         prefill_chunked_calls=state.prefill_chunked_calls,
+                        decode_mode=state.mode,
                         seal_batch_pages=state.seal_batch_pages,
                         value_backend=state.value_backend,
                         value_group_size=layout.value_group_size,

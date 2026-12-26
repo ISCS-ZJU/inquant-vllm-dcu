@@ -81,6 +81,8 @@ OK = "INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\nINQUAN
     (OK.replace("[shutdown] MPClient: complete", ""), "incomplete_or_repeated_shutdown"),
     (OK + "Exception ignored in: <function AsyncLLM.__del__ at 0x123>\n", "async_llm_finalizer"),
     ("[shutdown] Process manager: force killing remaining process EngineCore pid 10\n" + OK, "forced_worker_exit"),
+    (OK + "[shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=2\n",
+     "forced_worker_exit"),
 ])
 def test_audit_reads_log_after_child_exits(validation, tmp_path, monkeypatch, log, problem):
     import run_dcu_audit as audit

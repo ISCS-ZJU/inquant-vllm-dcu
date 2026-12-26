@@ -7,7 +7,10 @@ import math
 from pathlib import Path
 from statistics import median
 
-from run_validation import PASSKEY_PROTOCOL, method_label, passkey_result, passkey_stops, shutdown_issues
+from run_validation import (
+    LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, make_prompt, method_label, passkey_result, passkey_stops,
+    shutdown_issues, token_vocabulary, tokenizer_identity, validate_worker_mode,
+)
 
 REFERENCES = {"fused": "reference", "uniform-fused": "uniform"}
 
@@ -28,12 +31,12 @@ def request_identity(row):
     return tuple(row.get(k) for k in ("trial", "prompt_sha256", "prompt_tokens", "output_tokens", "passkey"))
 
 
-def check_protocol(result, *, tokenizer=None):
+def check_protocol(result, *, tokenizer=None, vocabulary=None):
     config = result["config"]
     protocol = result.get("passkey_protocol")
     stops = result.get("passkey_stop_token_ids")
     if protocol is not None:
-        if (protocol != PASSKEY_PROTOCOL or not isinstance(stops, list) or not stops
+        if (protocol not in (PASSKEY_PROTOCOL, LEGACY_PASSKEY_PROTOCOL) or not isinstance(stops, list) or not stops
                 or not all(type(t) is int and t >= 0 for t in stops)):
             raise ValueError("Invalid passkey protocol or stop tokens")
     elif stops is not None or "diagnostic_only" in config:
@@ -101,7 +104,8 @@ def check_protocol(result, *, tokenizer=None):
                     or r.get("answer_before_eos") != key or not isinstance(r.get("text"), str)
                     or not r["text"].lstrip().startswith(key)):
                 raise ValueError(f"Inconsistent answer before EOS: {r['trial']}")
-            if tokenizer is not None and not passkey_result(tokenizer, ids, stops, r["passkey"])["correct"]:
+            if tokenizer is not None and not passkey_result(
+                    tokenizer, ids, stops, r["passkey"], vocabulary=vocabulary)["correct"]:
                 raise ValueError(f"Decoded answer before EOS does not match passkey: {r['trial']}")
         if (per_length is not None) != ("stream_updates" in r):
             raise ValueError("Inconsistent stream capture")
@@ -135,7 +139,7 @@ def paired_requests(baseline, candidate):
     if a.get("tensor_parallel_size", 1) != b.get("tensor_parallel_size", 1):
         raise ValueError("Different tensor parallel sizes")
     for name in ("max_model_len", "timing_scope", "ignore_eos", "fixed_output_length", "build_sha256",
-                 "passkey_protocol", "passkey_stop_token_ids"):
+                 "passkey_protocol", "passkey_stop_token_ids", "tokenizer_identity"):
         if baseline.get(name) != candidate.get(name):
             raise ValueError(f"Different measured protocol: {name}")
     devices = lambda run: [cache["device"] for cache in worker_caches(run)]
@@ -176,30 +180,83 @@ def decode_intervals(rows, block_size):
     return complete_streams, boundary, ordinary
 
 
-def load_result(path):
-    raw = path.read_bytes()
+def load_result(path, *, allow_legacy=True):
     log = path.with_suffix(".log")
-    issues = shutdown_issues(log, result_sha256=hashlib.sha256(raw).hexdigest())
+    raw = path.read_bytes() if path.is_file() else None
+    issues = shutdown_issues(log, result_sha256=hashlib.sha256(raw).hexdigest() if raw is not None else None)
     if issues:
         raise ValueError(f"{log}: {', '.join(issues)}")
+    if raw is None:
+        raise ValueError(f"Missing result: {path}")
     result = json.loads(raw)
-    if result.get("passkey_protocol") != PASSKEY_PROTOCOL:
+    protocols = (PASSKEY_PROTOCOL, LEGACY_PASSKEY_PROTOCOL) if allow_legacy else (PASSKEY_PROTOCOL,)
+    if result.get("passkey_protocol") not in protocols:
         raise ValueError(f"{path}: missing or invalid passkey protocol")
+    if not result.get("build_sha256"):
+        raise ValueError(f"{path}: missing benchmark build identity")
     return result
 
 
-def check_answers(configs, model):
-    from transformers import AutoTokenizer
+class PasskeyVerifier:
+    """Rebuild inputs and answers from a local checkpoint, outside the timed process."""
 
+    def __init__(self, model):
+        from transformers import AutoTokenizer
+
+        self.config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+        self.tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True, trust_remote_code=False)
+        self.identity = tokenizer_identity(model, self.tokenizer)
+        self.stops = passkey_stops(self.tokenizer, self.config)
+        self.vocabulary = token_vocabulary(self.tokenizer)
+        self.prompts = {}
+
+    def prompt_hash(self, length, key):
+        if (length, key) not in self.prompts:
+            ids = make_prompt(self.tokenizer, length, key, non_thinking=self.config.get("model_type") == "qwen3")
+            if len(ids) != length:
+                raise ValueError("Rebuilt prompt has the wrong length")
+            self.prompts[length, key] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+        return self.prompts[length, key]
+
+    def check(self, result):
+        mode = result["config"]["mode"]
+        legacy = result["passkey_protocol"] == LEGACY_PASSKEY_PROTOCOL
+        if result["passkey_stop_token_ids"] != self.stops:
+            raise ValueError(f"{mode}: stop tokens differ from the local checkpoint")
+        if not legacy or "tokenizer_identity" in result:
+            identity = result.get("tokenizer_identity")
+            if (not isinstance(identity, dict) or any(identity.get(k) != self.identity[k]
+                    for k in ("files", "chat_template_sha256"))
+                    or not all(identity.get(k) for k in ("transformers", "tokenizers"))):
+                raise ValueError(f"{mode}: checkpoint or tokenizer differs from the recorded run")
+        check_protocol(result, tokenizer=self.tokenizer, vocabulary=self.vocabulary)
+        reports = worker_caches(result)
+        if len(reports) != result["config"].get("tensor_parallel_size", 1):
+            raise ValueError(f"{mode}: missing rank reports")
+        for report in reports:
+            if mode not in ("turboquant_4bit_nc", "turboquant_3bit_nc"):
+                validate_worker_mode(report, mode, allow_legacy=legacy)
+            if ("num_hidden_layers" in self.config
+                    and len(report["layers"]) != self.config["num_hidden_layers"]):
+                raise ValueError(f"{mode}: layer count differs from local checkpoint")
+        rows = result["requests"] + result["warmup_requests"]
+        if "profile_request" in result:
+            rows.append(result["profile_request"])
+        for row in rows:
+            if row["prompt_sha256"] != self.prompt_hash(row["prompt_tokens"], row["passkey"]):
+                raise ValueError(f"{mode}: prompt differs from local checkpoint for {row['trial']}")
+            if self.tokenizer.decode(row["output_token_ids"], skip_special_tokens=True) != row["text"]:
+                raise ValueError(f"{mode}: decoded text mismatch for {row['trial']}")
+            if not math.isclose(row["output_tokens_per_s"], row["output_tokens"] / request_e2e_s(row)):
+                raise ValueError(f"{mode}: inconsistent output rate for {row['trial']}")
+
+
+def check_answers(configs, model):
     if model is None:
         model = Path(next(iter(configs.values()))["config"]["model"])
-    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
-    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True, trust_remote_code=False)
-    stops = passkey_stops(tokenizer, config)
-    for mode, result in configs.items():
-        if result["passkey_stop_token_ids"] != stops:
-            raise ValueError(f"{mode}: stop tokens differ from the local checkpoint")
-        check_protocol(result, tokenizer=tokenizer)
+    verifier = PasskeyVerifier(model)
+    for result in configs.values():
+        verifier.check(result)
 
 
 def main():
@@ -213,7 +270,7 @@ def main():
     for path in args.results:
         try:
             result = load_result(path)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             parser.error(str(error))
         mode = result["config"]["mode"]
         if mode in configs:
@@ -229,11 +286,11 @@ def main():
             parser.error("Include BF16 or a reference/fused or uniform/uniform-fused pair")
     try:
         check_answers(configs, args.model)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         parser.error(str(error))
-    decode_rows = []
-    print("| mode | input | TTFT ms | decode ms/token | E2E ms | output tok/s | effective KV MiB | active pages MiB | pool MiB | passkey | exact output vs reference |")
-    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    table, decode_rows = [], []
+    table.append("| mode | input | TTFT ms | decode ms/token | E2E ms | output tok/s | effective KV MiB | active pages MiB | pool MiB | passkey | exact output vs reference |")
+    table.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for mode, result in configs.items():
         label = method_label(mode)
         by_length = collections.defaultdict(list)
@@ -261,15 +318,16 @@ def main():
             pool = sum(cache["pool_reserved_bytes"] for cache in worker_caches(result)) / mib
             correct = sum(row["correct"] for row in rows)
             e2e = median(request_e2e_s(row) for row in rows)
-            print(f"| {label} | {length} | {ttft * 1000:.2f} | {decode * 1000:.2f} | "
-                  f"{e2e * 1000:.2f} | {tps:.2f} | {effective:.2f} | {active_pages:.2f} | {pool:.2f} | "
-                  f"{correct}/{len(rows)} | {agree} |")
+            table.append(f"| {label} | {length} | {ttft * 1000:.2f} | {decode * 1000:.2f} | "
+                         f"{e2e * 1000:.2f} | {tps:.2f} | {effective:.2f} | {active_pages:.2f} | {pool:.2f} | "
+                         f"{correct}/{len(rows)} | {agree} |")
             if args.decode_breakdown:
                 complete, boundary, ordinary = decode_intervals(rows, result["config"]["block_size"])
                 boundary_ms = f"{median(boundary):.2f}" if boundary else "-"
                 ordinary_ms = f"{median(ordinary):.2f}" if ordinary else "-"
                 decode_rows.append(f"| {label} | {length} | {complete}/{len(rows)} | "
                                    f"{boundary_ms} ({len(boundary)}) | {ordinary_ms} ({len(ordinary)}) |")
+    print("\n".join(table))
     if args.decode_breakdown:
         print("\n| mode | input | single-token streams | page-boundary median ms (steps) | ordinary median ms (steps) |")
         print("| --- | ---: | ---: | ---: | ---: |")

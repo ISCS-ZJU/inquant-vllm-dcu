@@ -126,23 +126,30 @@ def test_page_audit_does_not_count_as_a_timing_run():
 @pytest.mark.parametrize("mode,reference", [("fused", "reference"), ("uniform-fused", "uniform")])
 def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
         mode, reference, tmp_path, monkeypatch, capsys):
-    from compare_validation import main, paired_requests
+    from compare_validation import PasskeyVerifier, main, paired_requests
     from run_validation import PASSKEY_PROTOCOL, finish_validation
     from tokenizers import Tokenizer, models
     from transformers import PreTrainedTokenizerFast
 
-    raw = Tokenizer(models.WordLevel({"123": 0, "<eos>": 1, " ": 2}))
+    raw = Tokenizer(models.WordLevel({"123": 0, "<eos>": 1, " ": 2, "<unk>": 3}, unk_token="<unk>"))
     PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>").save_pretrained(tmp_path)
     (tmp_path / "config.json").write_text('{"eos_token_id": 1}')
 
     control = benchmark(reference)
     control["config"]["keys"] = [123]
-    control.update(passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=[1])
+    verifier = PasskeyVerifier(tmp_path)
+    control.update(passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=[1],
+                   tokenizer_identity=verifier.identity)
+    layer = dict(backend="CUSTOM", dtype="torch.uint8", decode_mode="reference",
+                 donor_policy="uniform" if reference == "uniform" else "min_error")
+    control["cache"].update(layers=[layer], decode_workspace_bytes=0)
     for row in control["requests"] + control["warmup_requests"]:
         row.update(output_token_ids=[0, 1], answer_token_ids=[0], answer_before_eos="123",
-                   text="123", finish_reason="length")
+                   text="123", finish_reason="length", prompt_sha256=verifier.prompt_hash(255, 123))
     candidate = deepcopy(control)
     candidate["config"]["mode"] = mode
+    candidate["cache"]["layers"][0]["decode_mode"] = "fused"
+    candidate["cache"]["decode_workspace_bytes"] = 512
     candidate["requests"][1].update(output_token_ids=[0, 2], answer_token_ids=[0, 2], text="123  ")
     paths = []
     capsys.readouterr()

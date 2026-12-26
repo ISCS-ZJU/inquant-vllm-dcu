@@ -13,8 +13,8 @@ from types import SimpleNamespace
 from inquant.benchmarks import ruler_score
 from inquant.evaluation import GSM8K_GRADER, gsm_number, last_boxed
 
-from prepare_quality import digest, validate_prepared
-from run_quality import placement, quality_settings, record_matches, verified_prefix
+from prepare_quality import digest, quality_tokenizer, validate_prepared
+from run_quality import checked_prediction, placement, quality_settings, record_matches, verified_prefix
 from run_validation import write_result
 
 
@@ -146,9 +146,9 @@ def diagnostic(grade, row):
             "sealed_pages_by_rank": row.get("sealed_pages_by_rank")}
 
 
-def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats):
+def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *, model=None):
     data = json.loads(payload)
-    validate_prepared(data)
+    full_math = validate_prepared(data)
     cases = data["samples"]
     signature = digest(payload)
     a, a_workers, native = load_arm(baseline_paths, signature, cases, {"bf16"})
@@ -164,6 +164,10 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats):
     indexes = sorted(native)
     dataset = data["dataset"]
     selected = [cases[i] for i in indexes]
+    decoding = quality_tokenizer(data, model)
+    for rows in (native, candidate):
+        for row in rows.values():
+            row["prediction"] = checked_prediction(row, *decoding)
     a_grades = score_records(dataset, selected, [native[i] for i in indexes])
     b_grades = score_records(dataset, selected, [candidate[i] for i in indexes])
     groups = defaultdict(list)
@@ -187,9 +191,10 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats):
     return {"dataset": dataset, "grading": grading[dataset],
             "model": data["model"], "candidate_mode": b["mode"], "prepared_sha256": signature,
             "complete_prepared_coverage": len(native) == len(cases), "paired_examples": len(native),
-            "execution_verified": True, "diagnostic_partial": len(native) != len(cases),
+            "execution_verified": True,
+            "diagnostic_partial": len(native) != len(cases) or (dataset != "ruler_v1" and not full_math),
             "cases_without_history_reads": sum(row["compressed_read_steps"] == 0 for row in candidate.values()),
-            "whole_math_test_split": data["full_math_test_split"] and len(native) == len(cases),
+            "whole_math_test_split": full_math and len(native) == len(cases),
             "grade_timeouts": timeouts, "bootstrap_repeats": repeats, "groups": scores,
             "native_protocol": a, "candidate_protocol": b, "paired_results": comparisons}
 
@@ -202,6 +207,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared", required=True, type=Path)
+    parser.add_argument("--model", type=Path, help="Local tokenizer directory if the prepared checkpoint moved")
     parser.add_argument("--native", required=True, nargs="+", type=Path)
     parser.add_argument("--candidate", required=True, nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
@@ -211,7 +217,8 @@ def main():
     args = parser.parse_args()
     if args.bootstrap_repeats < 0:
         parser.error("Bootstrap repeats must be nonnegative")
-    report = compare(args.prepared.read_bytes(), args.native, args.candidate, args.allow_partial, args.bootstrap_repeats)
+    report = compare(args.prepared.read_bytes(), args.native, args.candidate, args.allow_partial,
+                     args.bootstrap_repeats, model=args.model)
     write_result(args.output, report)
 
 

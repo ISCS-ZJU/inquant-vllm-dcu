@@ -1,6 +1,7 @@
 """Exercise the public launch plan and fail-closed checks without a DCU."""
 import csv
 import inspect
+import json
 from importlib.util import find_spec, module_from_spec
 import os
 from pathlib import Path
@@ -173,9 +174,12 @@ def test_signed_change_from_individual_rounds():
 
 def test_completed_arm_with_failed_teardown_cannot_enter_timing_table(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    from types import SimpleNamespace
+    import compare_validation
 
     monkeypatch.setitem(sys.modules, "turboquant", SimpleNamespace(overlay=lambda: nullcontext(tmp_path)))
+    monkeypatch.setattr(compare_validation, "PasskeyVerifier", lambda path: SimpleNamespace(identity={}))
+    monkeypatch.setattr(verify_runtime, "verify_prompts", lambda *args: None)
+    monkeypatch.setattr(run_validation, "benchmark_identity", lambda *args: "a" * 64)
 
     def run(command, **kwargs):
         if "stdout" in kwargs:
@@ -194,7 +198,7 @@ def test_reject_inconsistent_timestamps_and_inputs():
     stream = [{"elapsed_s": float(i), "token_count": 1} for i in range(1, 129)]
     row = dict(prompt_sha256="a" * 64, output_token_ids=list(range(128)), output_tokens=128,
                correct=True, passkey=12345, prompt_tokens=32640, stream_updates=stream,
-               ttft_s=1, e2e_s=128, mean_decode_s=1)
+               ttft_s=1, e2e_s=128, mean_decode_s=1, output_tokens_per_s=1)
     inputs, generations = {}, {}
     benchmark_results.check_request(row, 12345, "iq", inputs, generations)
     with pytest.raises(ValueError, match="Input mismatch"):
@@ -202,3 +206,101 @@ def test_reject_inconsistent_timestamps_and_inputs():
     stream[1]["elapsed_s"] = 1
     with pytest.raises(ValueError, match="stream timing"):
         benchmark_results.check_request(row, 12345, "iq", inputs, generations)
+
+
+def test_qwen3_template_and_prompt_must_match_frozen_inputs(tmp_path):
+    config = tmp_path / "tokenizer_config.json"
+    config.write_text(json.dumps({"chat_template": "frozen"}), encoding="utf-8")
+    verifier = SimpleNamespace(config={"model_type": "qwen3"}, prompt_hash=lambda length, key: "b" * 64,
+                               tokenizer=SimpleNamespace(get_chat_template=lambda: "frozen"))
+    runtime = {"prompt_sha256": {"qwen3": {"28471": "b" * 64}}}
+    verify_runtime.verify_prompts("Qwen3-8B", tmp_path, runtime, verifier)
+    verifier.tokenizer.get_chat_template = lambda: "frozen "
+    with pytest.raises(ValueError, match="template"):
+        verify_runtime.verify_prompts("Qwen3-8B", tmp_path, runtime, verifier)
+    verifier.tokenizer.get_chat_template = lambda: "frozen"
+    verifier.prompt_hash = lambda length, key: "c" * 64
+    with pytest.raises(ValueError, match="prompt mismatch"):
+        verify_runtime.verify_prompts("Qwen3-8B", tmp_path, runtime, verifier)
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("digest", "missing_or_mismatched_result"), ("missing", "missing_or_mismatched_result"),
+    ("protocol", "passkey protocol"), ("build", "benchmark build"), ("tokenizer", "tokenizer"),
+    ("digit", "Decoded answer"), ("unknown", "Unmapped token"), ("prompt", "prompt differs"),
+    ("rate", "output rate"),
+])
+def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, defect, reason):
+    """Simulate one successful child. Even matching JSON/log hashes cannot prove correctness."""
+    from contextlib import nullcontext
+    import compare_validation
+
+    model = "Qwen2.5-7B-Instruct"
+    cfg = run_32k.MODELS[model]
+    output = tmp_path / "round"
+    spec = run_32k.plan(model, ["h1"], tmp_path, output)
+    keys = run_32k.KEYS["h"]
+    verifier = object.__new__(compare_validation.PasskeyVerifier)
+    verifier.config = {}
+    verifier.stops, verifier.vocabulary = [10], frozenset(range(11))
+    verifier.identity = dict(transformers="test", tokenizers="test", files={}, chat_template_sha256=None)
+    verifier.tokenizer = SimpleNamespace(decode=lambda ids, **kw: "".join(str(i) for i in ids if i != 10))
+    verifier.prompt_hash = lambda length, key: "d" * 64
+    monkeypatch.setitem(sys.modules, "turboquant", SimpleNamespace(overlay=lambda: nullcontext(tmp_path)))
+    monkeypatch.setattr(compare_validation, "PasskeyVerifier", lambda path: verifier)
+    monkeypatch.setattr(verify_runtime, "verify_prompts", lambda *args: None)
+    monkeypatch.setattr(run_validation, "benchmark_identity", lambda *args: "a" * 64)
+
+    def row(index, warmup=False):
+        key = keys[index]
+        digits = list(map(int, str(key)))
+        item = dict(trial=("warmup-" if warmup else "") + f"32640-{index}", passkey=key,
+                    prompt_sha256="d" * 64, prompt_tokens=32640, output_tokens=128,
+                    output_token_ids=digits + [10] * 123, answer_token_ids=digits, text=str(key),
+                    correct=True, answer_before_eos=str(key), finish_reason="length",
+                    stream_updates=[dict(token_count=1, elapsed_s=i) for i in range(1, 129)],
+                    ttft_s=1, mean_decode_s=1, e2e_s=128, output_tokens_per_s=1)
+        if not warmup:
+            item.update(allocator_memory={"after": {"peak_allocated_bytes": 1024}},
+                        memory={"effective_kv_bytes": 512})
+        return item
+
+    def child(command, **kwargs):
+        if "stdout" not in kwargs:
+            return
+        assert command[6] == "bf16"
+        config = dict(mode="bf16", tensor_parallel_size=1, platform="dcu", prompt_lengths=[32640],
+                      repetitions=5, warmups_per_length=2, decode_tokens=128, keys=keys, block_size=64,
+                      measure_memory_peaks=True, profile_trace=None, kv_cache_memory_bytes=cfg.gib * 2**30)
+        cache = dict(decode_workspace_bytes=0, model_runner_v2=True, worker="vllm_hcu.test",
+                     pool_reserved_bytes=1024, layers=[dict(backend="FLASH_ATTN", dtype="torch.bfloat16")] * cfg.layers)
+        data = dict(config=config, cache=cache, passkey_protocol=run_validation.PASSKEY_PROTOCOL,
+                    passkey_stop_token_ids=[10], tokenizer_identity=dict(verifier.identity), build_sha256="a" * 64,
+                    versions=run_32k.RUNTIME["environment"], max_model_len=32768, ignore_eos=True,
+                    fixed_output_length=True, warmup_requests=[row(i, True) for i in range(2)],
+                    requests=[row(i) for i in range(5)])
+        last = data["requests"][-1]
+        if defect == "digit":
+            last["output_token_ids"][0] = last["answer_token_ids"][0] = 1
+        elif defect == "unknown":
+            last["output_token_ids"][-1] = 99
+        elif defect == "rate":
+            last["output_tokens_per_s"] = 1000000
+        elif defect == "prompt":
+            data["warmup_requests"][0]["prompt_sha256"] = "0" * 64
+        elif defect == "protocol":
+            del data["passkey_protocol"]
+        elif defect == "build":
+            data["build_sha256"] = "b" * 64
+        elif defect == "tokenizer":
+            data["tokenizer_identity"]["transformers"] = "unexpected"
+        digest = run_validation.write_result(output / "h1-bf16.json", data)
+        log = kwargs["stdout"]
+        log.write("INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\nINQUANT_SHUTDOWN_END\n")
+        if defect != "missing":
+            log.write("INQUANT_RESULT_SHA256 " + ("0" * 64 if defect == "digest" else digest) + "\n")
+
+    monkeypatch.setattr(run_32k.subprocess, "run", child)
+    with pytest.raises(RuntimeError, match=reason):
+        run_32k.execute(spec, tmp_path, output)
+    assert not (output / "summary.json").exists()

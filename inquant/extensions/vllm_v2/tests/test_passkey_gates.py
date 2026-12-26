@@ -16,6 +16,9 @@ class Tokenizer:
     eos_token_id = 9
     all_special_tokens = ["<|endoftext|>"]
 
+    def get_vocab(self):
+        return {str(i): i for i in (1, 2, 3, 4, 5, 7, 8, 9)}
+
     def convert_tokens_to_ids(self, name):
         return 8
 
@@ -34,6 +37,24 @@ def test_only_the_exact_pre_eos_answer_counts(ids, want):
     stops = passkey_stops(Tokenizer(), {"eos_token_id": [7, 9]})
     assert stops == [7, 8, 9]
     assert passkey_result(Tokenizer(), ids, stops, 12)["correct"] is want
+
+
+@pytest.mark.parametrize("ids", [[1, 6, 2, 9], [1, 2, 9, 6], [1, 2, 999999], [True, 2, 9]])
+def test_reject_unmapped_tokens_including_holes_and_post_eos(ids):
+    from run_validation import passkey_result
+
+    with pytest.raises(ValueError, match="Unmapped token"):
+        passkey_result(Tokenizer(), ids, [9], 12)
+
+
+@pytest.mark.parametrize("unknown", [6, 999999])
+def test_comparison_rejects_unmapped_token_after_eos(unknown):
+    from compare_validation import check_protocol
+
+    data = report()
+    data["requests"][0].update(output_token_ids=[1, 2, 9, unknown])
+    with pytest.raises(ValueError, match="Unmapped token"):
+        check_protocol(data, tokenizer=Tokenizer())
 
 
 def report():
