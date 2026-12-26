@@ -1,8 +1,12 @@
 """Exercise the public launch plan and fail-closed checks without a DCU."""
 import csv
+import inspect
+from importlib.util import find_spec, module_from_spec
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -53,6 +57,71 @@ def test_plan_matches_recorded_arms(model, tmp_path, monkeypatch):
     assert not expected and not list(tmp_path.glob("*.log"))
 
 
+@pytest.fixture
+def decode_dispatcher(monkeypatch):
+    """Use the installed Python dispatcher and kernel signature without launching Triton."""
+    import inquant.paged_kv
+
+    spec = find_spec("inquant.paged_kv.kernels")
+    kernels = module_from_spec(spec)
+    language = SimpleNamespace(constexpr=int)
+    triton = SimpleNamespace(language=language, jit=lambda fn: MagicMock(signature=inspect.signature(fn)),
+                             next_power_of_2=lambda n: 1 << (n - 1).bit_length())
+    helpers = SimpleNamespace(_decode_tile=None, _decode_value_tile=None, _reduce_partials=MagicMock())
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "triton", triton)
+        patch.setitem(sys.modules, "triton.language", language)
+        patch.setitem(sys.modules, "inquant.triton_attention", helpers)
+        spec.loader.exec_module(kernels)
+    monkeypatch.setitem(sys.modules, spec.name, kernels)
+    monkeypatch.setattr(inquant.paged_kv, "kernels", kernels, raising=False)
+    return kernels
+
+
+@pytest.mark.parametrize("model", run_32k.MODELS)
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_iq_probe_observes_the_kernel_launch(model, mismatch, decode_dispatcher, monkeypatch):
+    import torch
+    import benchmark_worker
+    from inquant.paged_kv.layout import PageLayout
+
+    cfg = run_32k.MODELS[model]
+    heads, kv_heads = cfg.heads // cfg.tp, cfg.kv_heads // cfg.tp
+    layout = PageLayout(64, kv_heads, value_group_size=cfg.group)
+    layers = [dict(name=str(i), backend="CUSTOM", sealed_pages=511, check_k_by_layer=True,
+                   value_group_size=cfg.group) for i in range(cfg.layers)]
+    state = SimpleNamespace(tile=cfg.tile, seal_batch_pages=cfg.seal)
+    context = {row["name"]: SimpleNamespace(impl=SimpleNamespace(state=state)) for row in layers}
+    worker = benchmark_worker.BenchmarkReporter()
+    worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
+    monkeypatch.setattr(benchmark_worker.MemoryReporter, "inquant_v2_report", lambda self: dict(
+        layers=layers, pool_reserved_bytes=cfg.gib * 2**30, model_runner_v2=True, worker="vllm_hcu.test"))
+
+    # A mismatched launch must be rejected even when every layer reports the expected tile.
+    actual_tile = cfg.tile
+    if mismatch:
+        actual_tile = 64 if cfg.tile == 32 else 32
+    original = decode_dispatcher._paged_partials
+    assert worker.inquant_v2_report()["launch_probe"]["warm_launch"] is None
+    query = torch.empty(1, heads, 128, dtype=torch.bfloat16, device="meta")
+    cache = torch.empty(512, layout.page_bytes, dtype=torch.uint8, device="meta")
+    blocks = torch.arange(512, dtype=torch.int32, device="meta")
+    workspace = SimpleNamespace(acquire=lambda shape, device: torch.empty(shape, device=device))
+    decode_dispatcher.paged_decode(query, cache, blocks, query.new_empty(2, kv_heads, 64, 128),
+                                   510, 0, 0, layout, workspace, 128 ** -0.5,
+                                   input_precision="ieee", tile=actual_tile)
+    assert decode_dispatcher._paged_partials is original
+    original.__getitem__.return_value.assert_called_once()
+    report = worker.inquant_v2_report()
+    assert report["launch_probe"]["warm_launch"] == dict(
+        tile=actual_tile, pages=510, grid=[kv_heads, 511], workspace=[heads, 511, 130], restored=True)
+    if mismatch:
+        with pytest.raises(ValueError, match="Unexpected iq worker configuration"):
+            benchmark_results.check_launch(report, cfg, "iq")
+    else:
+        benchmark_results.check_launch(report, cfg, "iq")
+
+
 def test_operator_hashes_cover_the_installed_sources(tmp_path, monkeypatch):
     """Every measured operator lives in an installable package."""
     config = run_32k.RUNTIME
@@ -61,7 +130,6 @@ def test_operator_hashes_cover_the_installed_sources(tmp_path, monkeypatch):
         assert f"inquant/paged_kv/{name}.py" in config["modules_sha256"]
     assert "inquant_vllm_v2/paged_attention.py" in config["modules_sha256"]
     # A changed installed operator must fail the preflight even if the checkout matches.
-    from types import SimpleNamespace
     from shutil import copytree
     for package, source in verify_runtime.SOURCES.items():
         copytree(source, tmp_path / package)

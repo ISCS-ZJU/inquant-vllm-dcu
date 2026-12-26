@@ -38,7 +38,13 @@ class BenchmarkReporter(TensorParallelReporter):
                                           bits=kw["MSE_BITS"], value_bits=kw["VQB"],
                                           nc=kw["NORM_CORRECTION"], workspace=list(a[5].shape))
                         else:
-                            values.update(tile=a[24], pages=a[7], workspace=list(a[4].shape))
+                            # Bind the actual warmup call by kernel parameter name.
+                            # Triton launch options (e.g. num_warps) are not kernel parameters.
+                            signature = original.signature
+                            named = {k: v for k, v in kw.items() if k in signature.parameters}
+                            args = signature.bind(*a, **named).arguments
+                            values.update(tile=args["TILE"], pages=args["N_PAGES"],
+                                          workspace=list(args["PARTIAL"].shape))
                         result = original[grid](*a, **kw)
                         worker._probe_launch = values
                         print("WARM_LAUNCH", values, flush=True)
