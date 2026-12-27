@@ -7,6 +7,8 @@ import sqlite3
 from time import perf_counter
 from uuid import uuid4
 
+from inquant.evaluation import fingerprint
+
 from prepare_quality import digest, quality_tokenizer, validate_prepared
 from run_validation import (add_mode_argument, configure_runtime, create_engine, method_label, passkey_stops,
                             require_mapped_tokens, runtime_versions, start_counters, tensor_parallel_shape,
@@ -99,23 +101,44 @@ def read_steps(prompt, output, block):
     return max(0, output - 1 - max(0, block - prompt))
 
 
+def request_id(slot):
+    return f"quality-{slot}"
+
+
 async def generate(engine, args, case, slot, previous):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
     params = SamplingParams(temperature=0, max_tokens=case["max_new_tokens"], ignore_eos=False,
                             stop_token_ids=args.stop_token_ids, output_kind=RequestOutputKind.FINAL_ONLY)
+    # Keep the frozen prompt independent of any list an engine adapter can edit.
+    snapshot = tuple(case["input_ids"])
+    if fingerprint(snapshot) != case["prompt_sha256"]:
+        raise ValueError(f"Frozen prompt changed at slot {slot}")
+    inputs = {"prompt_token_ids": list(snapshot)}
+    trial = request_id(slot)
     start = perf_counter()
     final = None
-    async for update in engine.generate({"prompt_token_ids": case["input_ids"]}, params, f"quality-{slot}"):
+    async for update in engine.generate(inputs, params, trial):
+        if final is not None:
+            raise RuntimeError(f"Multiple final responses at slot {slot}")
         final = update
     elapsed = perf_counter() - start
     if final is None or not final.finished or len(final.outputs) != 1:
         raise RuntimeError(f"Incomplete generation: {case['id']}")
+    # RequestOutput carries the external request ID, not the internal scheduler ID.
+    returned = getattr(final, "prompt_token_ids", None)
+    if (getattr(final, "request_id", None) != trial or not isinstance(returned, (list, tuple))
+            or tuple(returned) != snapshot or inputs.get("prompt_token_ids") != list(snapshot)):
+        raise RuntimeError(f"Quality response does not match request at slot {slot}")
+    response_prompt = fingerprint(returned)
+    if response_prompt != case["prompt_sha256"]:
+        raise RuntimeError(f"Quality response prompt differs at slot {slot}")
     result, = final.outputs
     output = list(result.token_ids)
-    prompt = len(case["input_ids"])
+    prompt = len(snapshot)
     row = {"slot": slot, "id": case["id"], "prompt_sha256": case["prompt_sha256"],
+           "request_id": final.request_id, "response_prompt_sha256": response_prompt,
            "input_tokens": prompt, "max_new_tokens": case["max_new_tokens"], "prediction": result.text,
            "output_token_ids": output, "output_tokens": len(output), "finish_reason": result.finish_reason,
            "generation_wall_s": elapsed, "compressed_read_steps": 0}
@@ -149,7 +172,7 @@ def batch_digest(header, batch, records):
     return digest(json.dumps([header, evidence, records], sort_keys=True, allow_nan=False).encode())
 
 
-def validate_batch(args, shape, batch, rows):
+def validate_batch(args, shape, batch, rows, *, require_identity=True):
     tp, block = args.tensor_parallel_size, args.block_size
     ranks, reports = batch["ranks"], batch["cache_by_rank"]
     if len(reports) != tp:
@@ -170,7 +193,10 @@ def validate_batch(args, shape, batch, rows):
     longest = max(lengths)
     active_pages = (longest + block - 1) // block
     sealed = 0
-    for row, length in zip(rows, lengths, strict=True):
+    for slot, (row, length) in enumerate(zip(rows, lengths, strict=True), start=batch["slice"][0]):
+        if require_identity and (row.get("request_id") != request_id(slot)
+                                 or row.get("response_prompt_sha256") != row["prompt_sha256"]):
+            raise ValueError(f"Missing or inconsistent quality response identity at slot {slot}")
         prompt, output = row["input_tokens"], row["output_tokens"]
         pages = length // block
         steps = read_steps(prompt, output, block) if packed else 0
@@ -212,7 +238,7 @@ def validate_batch(args, shape, batch, rows):
                 validate_adaptive_k(layer, shape[0])
 
 
-def verified_prefix(args, header, shape, batches, records):
+def verified_prefix(args, header, shape, batches, records, *, require_identity=True):
     """Return the first slot not covered by contiguous, checked receipts."""
     slot = args.start
     seen = set()
@@ -228,7 +254,7 @@ def verified_prefix(args, header, shape, batches, records):
         rows = [records[i] for i in range(start, stop)]
         if batch["sha256"] != batch_digest(header, batch, rows):
             raise ValueError("Execution receipt does not match this shard")
-        validate_batch(args, shape, batch, rows)
+        validate_batch(args, shape, batch, rows, require_identity=require_identity)
         slot = stop
     return slot
 

@@ -582,7 +582,25 @@ def test_allocator_peak_must_match_reset_increment_and_bounds():
             benchmark_results.allocation_peak(dict(snapshot, **change), report)
 
 
-def test_parent_rechecks_order_and_independent_samples(tmp_path, monkeypatch):
+def test_parent_rechecks_rounds_and_method_order(tmp_path):
+    model = "Qwen2.5-7B-Instruct"
+    output = tmp_path / "out"
+    spec = run_32k.plan(model, ["h1", "h2"], tmp_path, output)
+    with pytest.raises(ValueError, match="method order"):
+        run_32k.execute(dict(spec, jobs=spec["jobs"][::-1]), tmp_path, output)
+    with pytest.raises(ValueError, match="rounds"):
+        run_32k.execute(run_32k.plan(model, ["h1", "h1"], tmp_path, output), tmp_path, output)
+
+
+@pytest.mark.parametrize("source,target", [
+    (None, None),
+    ("h1-iq/32640-0", "h1-iq/32640-1"),
+    ("h1-iq/warmup-32640-1", "h1-iq/32640-1"),
+    ("h1-iq/32640-2", "h1-tq4/32640-2"),
+    ("h1-iq/warmup-32640-0", "h1-tq3/warmup-32640-0"),
+    ("h1-tq3/32640-3", "h2-tq3/32640-3"),
+])
+def test_parent_checks_each_request_timing_before_summary(tmp_path, monkeypatch, source, target):
     from contextlib import nullcontext
     import compare_validation
     import turboquant
@@ -591,11 +609,6 @@ def test_parent_rechecks_order_and_independent_samples(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text("{}", encoding="utf8")
     output = tmp_path / "out"
     spec = run_32k.plan(model, ["h1", "h2"], tmp_path, output)
-    with pytest.raises(ValueError, match="method order"):
-        run_32k.execute(dict(spec, jobs=spec["jobs"][::-1]), tmp_path, output)
-    with pytest.raises(ValueError, match="rounds"):
-        run_32k.execute(run_32k.plan(model, ["h1", "h1"], tmp_path, output), tmp_path, output)
-
     monkeypatch.setattr(turboquant, "overlay", lambda: nullcontext(tmp_path))
     monkeypatch.setattr(verify_runtime, "verify_prompts", lambda *args: None)
     monkeypatch.setattr(run_validation, "benchmark_identity", lambda *args: "a" * 64)
@@ -606,19 +619,33 @@ def test_parent_rechecks_order_and_independent_samples(tmp_path, monkeypatch):
     def child(command, **kwargs):
         if "stdout" not in kwargs:
             return
-        method = command[6]
+        block, method = command[5:7]
         args = run_validation.arguments(command[7:])
         args.mode = run_32k.DTYPES.get(method, args.mode)
-        stream = [dict(elapsed_s=i + run_32k.METHODS.index(method)) for i in range(1, 129)]
+
+        def row(trial):
+            # All outputs, TTFTs and end times match. Only one interior timestamp varies.
+            label = f"{block}-{method}/{trial}"
+            stream = [dict(elapsed_s=i, token_count=1) for i in range(1, 129)]
+            stream[63]["elapsed_s"] += len(streams) / 1024
+            streams[label] = streams[source] if label == target else stream
+            return dict(trial=trial, stream_updates=streams[label], output_token_ids=list(range(128)))
+
         result = dict(config=dict(vars(args), audit_pages=False), passkey_protocol=run_validation.PASSKEY_PROTOCOL,
                       benchmark_sha256=spec["benchmark_sha256"],
                       versions=run_32k.RUNTIME["environment"], tokenizer_identity={}, build_sha256="a" * 64,
-                      requests=[dict(stream_updates=stream)] * 5)
+                      warmup_requests=[row(f"warmup-32640-{i}") for i in range(2)],
+                      requests=[row(f"32640-{i}") for i in range(5)])
         digest = run_validation.write_result(args.output, result)
         kwargs["stdout"].write("INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
                                f"INQUANT_SHUTDOWN_END\nINQUANT_RESULT_SHA256 {digest}\n")
 
+    streams = {}
     monkeypatch.setattr(run_32k.subprocess, "run", child)
-    with pytest.raises(RuntimeError, match="h2-tq3: Repeated 32K timing trace"):
+    if source is None:
+        run_32k.execute(spec, tmp_path, output)
+        assert (output / "summary.json").is_file()
+        return
+    with pytest.raises(RuntimeError, match=f"Repeated timing trace: {target} matches {source}"):
         run_32k.execute(spec, tmp_path, output)
     assert not (output / "summary.json").exists()

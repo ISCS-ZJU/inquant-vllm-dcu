@@ -132,7 +132,7 @@ def execute(spec, weights, output):
     from verify_runtime import verify_prompts
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
-        from compare_validation import PasskeyVerifier, load_result
+        from compare_validation import PasskeyVerifier, check_timing_traces, load_result
         from run_validation import arguments, benchmark_identity
     finally:
         sys.path.pop(0)
@@ -145,7 +145,7 @@ def execute(spec, weights, output):
     verifier = PasskeyVerifier(weights)
     verify_prompts(model, weights, RUNTIME, verifier)
     expected_build = benchmark_identity(weights, verifier.identity)
-    inputs, generations, rows, measured = {}, {}, {}, set()
+    inputs, generations, rows, traces = {}, {}, {}, {}
     with turboquant.overlay() as overlay:
         for job in spec["jobs"]:
             block, method = job["round"], job["method"]
@@ -172,11 +172,7 @@ def execute(spec, weights, output):
                 if result["config"] != expected:
                     raise ValueError("Unexpected round, method or 32K request configuration")
                 row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations, log=log)
-                # Relabelling and rehashing an old result must not create a second timing sample.
-                trace = tuple(u["elapsed_s"] for r in result["requests"] for u in r["stream_updates"])
-                if trace in measured:
-                    raise ValueError("Repeated 32K timing trace")
-                measured.add(trace)
+                check_timing_traces(result, tag, traces)
             except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
                 raise RuntimeError(f"Invalid result for {tag}: {error}. See {log}") from error
             rows.setdefault(block, {})[method] = row

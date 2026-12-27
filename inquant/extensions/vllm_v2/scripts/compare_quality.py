@@ -18,7 +18,7 @@ from run_quality import checked_prediction, placement, quality_settings, record_
 from run_validation import write_result
 
 
-def checked_shard(shard, prepared_sha, cases, modes):
+def checked_shard(shard, prepared_sha, cases, modes, *, allow_unbound=False):
     cfg = shard["header"].copy()
     start, stop = cfg.pop("slice")
     batches = shard.get("execution_batches")
@@ -44,20 +44,27 @@ def checked_shard(shard, prepared_sha, cases, modes):
         if not record_matches(row, cases[slot], slot):
             raise ValueError(f"Unmatched or incomplete case at slot {slot}")
     records = {row["slot"]: row for row in selected}
+    # Only a wholly unbound archive may be rescored without request evidence.
+    # This flag is part of the comparison protocol, so it must match across
+    # all shards and both arms.
+    unbound = allow_unbound and not any("request_id" in row or "response_prompt_sha256" in row for row in selected)
+    cfg["request_identity_verified"] = not unbound
     args = SimpleNamespace(**cfg, start=start, stop=stop)
     quality_settings(args)
-    end = verified_prefix(args, shard["header"], cfg["rank_shape"], batches, records)
+    end = verified_prefix(args, shard["header"], cfg["rank_shape"], batches, records,
+                          require_identity=not unbound)
     if end != stop:
         raise ValueError("Unverified records in shard")
     return cfg, placement(shard["cache_by_rank"]), records
 
 
-def load_arm(paths, prepared_sha, cases, modes):
+def load_arm(paths, prepared_sha, cases, modes, *, allow_unbound=False):
     header = workers = None
     records = {}
     for path in paths:
         try:
-            cfg, layout, rows = checked_shard(json.loads(path.read_bytes()), prepared_sha, cases, modes)
+            cfg, layout, rows = checked_shard(json.loads(path.read_bytes()), prepared_sha, cases, modes,
+                                              allow_unbound=allow_unbound)
         except (KeyError, IndexError, RuntimeError, TypeError, ValueError) as error:
             raise ValueError(f"Invalid quality shard {path}: {error}") from error
         if header is not None and (cfg != header or layout != workers):
@@ -146,14 +153,15 @@ def diagnostic(grade, row):
             "sealed_pages_by_rank": row.get("sealed_pages_by_rank")}
 
 
-def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *, model=None):
+def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *, model=None, allow_unbound=False):
     data = json.loads(payload)
     full_math = validate_prepared(data)
     full_set = published_ruler(data["source"]) if data["dataset"] == "ruler_v1" else full_math
     cases = data["samples"]
     signature = digest(payload)
-    a, a_workers, native = load_arm(baseline_paths, signature, cases, {"bf16"})
-    b, b_workers, candidate = load_arm(candidate_paths, signature, cases, {"uniform", "fused"})
+    a, a_workers, native = load_arm(baseline_paths, signature, cases, {"bf16"}, allow_unbound=allow_unbound)
+    b, b_workers, candidate = load_arm(candidate_paths, signature, cases, {"uniform", "fused"},
+                                       allow_unbound=allow_unbound)
     if ({key: value for key, value in a.items() if key not in ("mode", "value_group_size")}
             != {key: value for key, value in b.items() if key not in ("mode", "value_group_size")}
             or [row[:2] for row in a_workers] != [row[:2] for row in b_workers]
@@ -189,11 +197,12 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *,
                                             "loss_pp": mean(s["loss_pp"] for s in tasks)}
     timeouts = sum(g.get("grader_timeout", False) for g in a_grades + b_grades)
     grading = {"ruler_v1": "ruler_v1", "gsm8k": GSM8K_GRADER, "math500": "math_verify==0.8.0"}
+    bound = a["request_identity_verified"]
     return {"dataset": dataset, "grading": grading[dataset],
             "model": data["model"], "candidate_mode": b["mode"], "prepared_sha256": signature,
             "complete_prepared_coverage": len(native) == len(cases), "paired_examples": len(native),
-            "execution_verified": True,
-            "diagnostic_partial": len(native) != len(cases) or not full_set,
+            "execution_verified": bound, "request_identity_verified": bound,
+            "diagnostic_partial": not bound or len(native) != len(cases) or not full_set,
             "cases_without_history_reads": sum(row["compressed_read_steps"] == 0 for row in candidate.values()),
             "whole_math_test_split": full_math and len(native) == len(cases),
             "grade_timeouts": timeouts, "bootstrap_repeats": repeats, "groups": scores,
@@ -214,12 +223,14 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--allow-partial", action="store_true",
                         help="Compare a diagnostic subset. Every supplied shard still requires verified batches.")
+    parser.add_argument("--allow-unbound", action="store_true",
+                        help="Rescore archives lacking request IDs and response prompt hashes for diagnostics only.")
     parser.add_argument("--bootstrap-repeats", type=int, default=10000, help="Use 0 for fixed-set scores")
     args = parser.parse_args()
     if args.bootstrap_repeats < 0:
         parser.error("Bootstrap repeats must be nonnegative")
     report = compare(args.prepared.read_bytes(), args.native, args.candidate, args.allow_partial,
-                     args.bootstrap_repeats, model=args.model)
+                     args.bootstrap_repeats, model=args.model, allow_unbound=args.allow_unbound)
     write_result(args.output, report)
 
 

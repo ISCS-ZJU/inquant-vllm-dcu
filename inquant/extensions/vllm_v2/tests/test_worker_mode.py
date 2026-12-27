@@ -266,7 +266,8 @@ def test_report_captures_dispatch_for_every_layer(validation, setting, value):
 
 
 @pytest.mark.parametrize("defect", ["stale", "short", "extra", "renamed", "duplicate", "negative",
-                                    "not_integer", "missing_rank", "missing_snapshot", "wrong_length"])
+                                    "not_integer", "missing_rank", "missing_snapshot", "wrong_length",
+                                    "zero_peak", "low_peak", "high_peak", "missing_peak"])
 def test_execution_deltas_include_warmup_profile_and_measured_requests(validation, defect):
     val, report = validation
     args = SimpleNamespace(mode="fused", block_size=64)
@@ -275,11 +276,13 @@ def test_execution_deltas_include_warmup_profile_and_measured_requests(validatio
     ranks[1]["layers"][0].update(prefill_calls=13, decode_calls=41)
     starts = val.start_counters(ranks, args.mode)
     requests = [dict(prompt_tokens=255, output_tokens=32) for _ in range(4)]
+    requests[0]["prompt_tokens"] = 270
     for rank in ranks:
+        rank["pool_pages"] = 6
         for layer in rank["layers"]:
             layer["prefill_calls"] += 4
             layer["decode_calls"] += 124
-            layer.update(active_tokens=286, sealed_pages=4)
+            layer.update(active_tokens=286, sealed_pages=4, peak_tokens=301)
     val.validate_execution(starts, ranks, requests, args, 1)
     layer = ranks[1]["layers"][1]
     if defect == "stale":
@@ -302,6 +305,10 @@ def test_execution_deltas_include_warmup_profile_and_measured_requests(validatio
         starts = None
     elif defect == "wrong_length":
         layer["active_tokens"] -= 1
+    elif defect == "missing_peak":
+        del layer["peak_tokens"]
+    else:
+        layer["peak_tokens"] = {"zero_peak": 0, "low_peak": 300, "high_peak": 321}[defect]
     with pytest.raises(ValueError):
         val.validate_execution(starts, ranks, requests, args, 1)
 

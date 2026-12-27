@@ -101,8 +101,8 @@
   },
   "scripts_sha256": {
     "check_tensor_parallel.py": "4877390aa0bcf4f943167124f614891846059094ee0a78d5c9f11d4f3d43694a",
-    "run_validation.py": "dc2bafc7e29b2709711b2d0cb96c534d5b3373ef45c7f0f040002f2615920fa0",
-    "compare_validation.py": "9703fd620add039de4fe48c87c83e7d8509c0f55a397370224f3b212214c85b1"
+    "run_validation.py": "9fc9e984578cdd43e7bc9f836be07d1bba31d1780dee5674df6e607373844925",
+    "compare_validation.py": "89f10e6c59d0cdef4c2244a6a94b24b18900de93e321ed72f95221a9f8a0d854"
   },
   "prompt_sha256": {
     "qwen2": {
@@ -128,7 +128,7 @@
     "arm.py": "06b4b6d42a6a0857a4011354ed604eef9bab5595232db3496f9650e066c297cf",
     "benchmark_results.py": "9093d531ec55500a3e824d0047b17344a835edb87cc6a9d2c611ce5dff833846",
     "benchmark_worker.py": "c85be345707cfe06d3c3614ea97790e67b7795ab010807f19f6c63529c170085",
-    "run_32k.py": "2d9c5ba672e811ee24942f5ea11fed1c7e49f2204bb9120482a1c9bf1c85986e",
+    "run_32k.py": "c08fe7a93e397917fd88e5e9aa540770f54d09d017813d68cecb1dd812e61fc9",
     "turboquant.py": "3a41595923aa546034fc79bcea6bab1d76519757a365f730be071acd641363c9",
     "verify_runtime.py": "7ae9078f477b4699019cbbd8c90d0e7ddd6dd1994d50f6fa41eb223f7a46d60f"
   }

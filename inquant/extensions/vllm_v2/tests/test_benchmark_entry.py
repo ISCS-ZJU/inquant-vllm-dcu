@@ -72,6 +72,65 @@ def test_delivery_reports_latency_without_counting_it_as_an_acceptance_cell():
     assert "passed" not in round1
 
 
+@pytest.mark.parametrize("lost_fifths", [149, 150, 151])
+def test_ruler_loss_is_inclusive_at_three_points(lost_fifths):
+    from recompute_delivery import ruler_result
+
+    whole, fraction = divmod(lost_fifths, 5)
+    vt = [[1, 0]] * whole + [[1, (5 - fraction) / 5]] + [[1, 1]] * (499 - whole)
+    report = ruler_result({"niah_multikey_1": [[1, 1]] * 500, "vt": vt})
+    assert report["loss_pp"] == lost_fifths / 50
+    assert report["passed"] == (lost_fifths <= 150)
+
+
+@pytest.mark.parametrize("saved", [19, 20, 21])
+def test_snapkv_savings_must_reach_twenty_percent_on_both_requests(saved):
+    from recompute_delivery import space_result
+
+    rows = [[32640, 128, 100, 80], [32640, 128, 100, 100 - saved]]
+    report = space_result({"requests": rows})
+    assert report["reductions"] == [0.2, saved / 100]
+    assert report["passed"] == (saved >= 20)
+
+
+@pytest.mark.parametrize("model", ["Qwen3-14B", "Qwen2.5-72B-Instruct"])
+@pytest.mark.parametrize("index", [2, 3])
+def test_snapkv_rejects_single_rank_bytes_for_either_method(model, index):
+    from recompute_delivery import EVIDENCE, recompute
+
+    evidence = json.loads(EVIDENCE.read_bytes())
+    row = evidence["models"][model]["snapkv"]["requests"][1]
+    row[index] //= 2 if model == "Qwen3-14B" else 4
+    with pytest.raises(ValueError, match="SnapKV"):
+        recompute(evidence)
+
+
+@pytest.mark.parametrize("arm,minimum", [("bf16-32k", 512), ("fused-32k", 513), ("fused-small-32k", 513)])
+def test_72b_capacity_checks_each_rank_and_both_requests(arm, minimum):
+    from recompute_delivery import ADDENDUM, EVIDENCE, capacity_result
+
+    capacity = json.loads(EVIDENCE.read_bytes())["models"][ADDENDUM]["capacity"]
+    row = capacity["arms"][arm]
+    width = row["page_bytes_by_rank"][-1]
+    extent = minimum * 80 * width
+    pools = row["pool_reserved_bytes_by_rank"]
+    for size in (extent, (extent + 4095) // 4096 * 4096):
+        pools[-1] = size
+        assert capacity_result(capacity)["passed"]
+    for size in (extent - 80 * width, extent + 1):
+        pools[-1] = size
+        with pytest.raises(ValueError, match="capacity"):
+            capacity_result(capacity)
+    pools[-1] = extent
+    row["page_bytes_by_rank"][-1] //= 2
+    with pytest.raises(ValueError, match="accounting"):
+        capacity_result(capacity)
+    row["page_bytes_by_rank"][-1] = width
+    row["effective_kv_bytes"][1] //= 4
+    with pytest.raises(ValueError, match="accounting"):
+        capacity_result(capacity)
+
+
 def test_core_coverage_is_required_even_when_the_primary_total_is_above_minimum():
     from recompute_delivery import EVIDENCE, recompute
 

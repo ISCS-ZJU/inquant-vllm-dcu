@@ -365,12 +365,30 @@ def check_memory(result, shape):
                 raise ValueError(f"{args.mode}: inconsistent {field} for {row['trial']}")
 
 
+def check_timing_traces(result, source, seen):
+    """Require independent request timings across every run in this comparison."""
+    rows = result["warmup_requests"] + result["requests"]
+    if "profile_request" in result:
+        rows.append(result["profile_request"])
+    for row in rows:
+        trace = tuple(update["elapsed_s"] for update in row.get("stream_updates", ()))
+        # A single delivery gives only a duration, not a sequence of timestamps.
+        if len(trace) < 2:
+            continue
+        location = f"{source}/{row['trial']}"
+        if trace in seen:
+            raise ValueError(f"Repeated timing trace: {location} matches {seen[trace]}")
+        seen[trace] = location
+
+
 def check_answers(configs, model, logs):
     if model is None:
         model = Path(next(iter(configs.values()))["config"]["model"])
     verifier = PasskeyVerifier(model)
+    traces = {}
     for mode, result in configs.items():
         verifier.check(result)
+        check_timing_traces(result, f"{logs[mode]} ({mode})", traces)
         shape = tensor_parallel_shape(model, result["config"].get("tensor_parallel_size", 1))
         if mode in TURBOQUANT_MODES:
             check_turboquant(result, shape, logs[mode], verifier.config["num_attention_heads"])

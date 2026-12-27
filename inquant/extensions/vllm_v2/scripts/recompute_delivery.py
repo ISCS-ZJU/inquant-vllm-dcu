@@ -4,7 +4,7 @@ import argparse
 import json
 from math import isclose, isfinite
 from pathlib import Path
-from statistics import mean, median
+from statistics import median
 
 
 EVIDENCE = Path(__file__).resolve().parents[1] / "evidence" / "measurements.json"
@@ -24,6 +24,18 @@ MATH_CASES = {"gsm8k": 1319, "math500": 500}
 RULER_TASKS = {"niah_multikey_1", "vt"}
 MODES = ("bf16", "fused")
 SHAPE = [32640, 128]
+# Attention layers, global KV heads and value group size. Keep this check
+# independent of the measured byte counts and the installed inference stack.
+KV_GEOMETRY = {
+    "Qwen2.5-7B-Instruct": (28, 4, 64),
+    "Qwen2.5-32B-Instruct": (64, 8, 64),
+    ADDENDUM: (80, 8, 64),
+    "Qwen3-8B": (36, 8, 64),
+    "Qwen3-14B": (40, 8, 32),
+    "Qwen3-32B": (64, 8, 64),
+}
+BLOCK = 64
+LIVE_TOKENS = sum(SHAPE) - 1
 
 
 def require(condition, message):
@@ -58,15 +70,23 @@ def math_result(scores, size):
 def ruler_result(tasks):
     require(tasks.keys() == RULER_TASKS, "Missing a RULER task")
     results = {}
+    # Both tasks have 500 examples. Score in fifths so the inclusive
+    # three-percentage-point boundary does not depend on float rounding.
+    units = dict.fromkeys(MODES, 0)
     for name, rows in tasks.items():
         allowed = (0, 1) if name == "niah_multikey_1" else (0, .2, .4, .6, .8, 1)
         require(len(rows) == 500 and all(len(row) == 2 and all(type(v) in (float, int) and v in allowed
                                                               for v in row) for row in rows),
                 f"Wrong RULER score coverage for {name}")
-        results[name] = dict(zip(MODES, map(mean, zip(*rows, strict=True)), strict=True))
-    scores = {mode: mean(result[mode] for result in results.values()) for mode in MODES}
-    loss = (scores["bf16"] - scores["fused"]) * 100
-    return {**scores, "tasks": results, "pairs": 1000, "loss_pp": loss, "passed": loss <= 3}
+        results[name] = {}
+        for mode, column in zip(MODES, zip(*rows, strict=True), strict=True):
+            score = sum(int(v * 5) for v in column)
+            units[mode] += score
+            results[name][mode] = score / (5 * len(rows))
+    total = 5 * 1000
+    scores = {mode: value / total for mode, value in units.items()}
+    loss = (units["bf16"] - units["fused"]) * 100
+    return {**scores, "tasks": results, "pairs": 1000, "loss_pp": loss / total, "passed": loss <= 3 * total}
 
 
 def latency_result(evidence):
@@ -133,23 +153,53 @@ def parity_results(diagnostics):
     return results
 
 
+def kv_bytes(model):
+    """Derive full-model live KV totals and per-layer page widths before tensor parallelism."""
+    layers, heads, group = KV_GEOMETRY[model]
+    token = heads * 128 * 2 * 2  # K and V, both BF16
+    # 96 payload bytes per token/head, 832 K metadata bytes per page/head
+    # and a pair of FP16 value statistics per group.
+    page = heads * (BLOCK * (96 + 4 * (128 // group)) + 832)
+    sealed, tail = divmod(LIVE_TOKENS, BLOCK)
+    fused = layers * (sealed * page + (tail + 4) * token)
+    snap = layers * (SHAPE[0] // 2 + SHAPE[1] - 1) * token
+    return {"bf16": layers * LIVE_TOKENS * token, "fused": fused, "snapkv": snap,
+            "bf16_page": BLOCK * token, "fused_page": page}
+
+
 def space_result(evidence):
     rows = evidence["requests"]
     require(len(rows) == 2 and all(len(row) == 4 and row[:2] == SHAPE
             and all(type(v) is int for v in row) and 0 < row[3] <= row[2] for row in rows),
             "Wrong SnapKV paired measurements")
-    reductions = [1 - fused / snapkv for _, _, snapkv, fused in rows]
-    return {"reductions": reductions, "passed": all(value >= 0.20 for value in reductions)}
+    reductions = [(snapkv - fused) / snapkv for _, _, snapkv, fused in rows]
+    passed = all(5 * (snapkv - fused) >= snapkv for _, _, snapkv, fused in rows)
+    return {"reductions": reductions, "passed": passed}
 
 
 def capacity_result(evidence):
     arms = evidence["arms"]
     require(arms.keys() == {"bf16-32k", "fused-32k", "fused-small-32k"}, "Missing a 72B capacity arm")
-    for arm in arms.values():
-        for field, count in (("effective_kv_bytes", 2), ("page_bytes_by_rank", 4),
-                             ("pool_reserved_bytes_by_rank", 4)):
+    layers, _, _ = KV_GEOMETRY[ADDENDUM]
+    tp = 4
+    sizes = kv_bytes(ADDENDUM)
+    active = (LIVE_TOKENS + BLOCK - 1) // BLOCK
+    for name, arm in arms.items():
+        for field, count in (("effective_kv_bytes", 2), ("page_bytes_by_rank", tp),
+                             ("pool_reserved_bytes_by_rank", tp)):
             require(len(arm[field]) == count and all(type(v) is int and v > 0 for v in arm[field]),
                     f"Wrong 72B capacity coverage for {field}")
+        mode = name.split("-")[0]
+        width = sizes[f"{mode}_page"] // tp
+        require(arm["page_bytes_by_rank"] == [width] * tp
+                and arm["effective_kv_bytes"] == [sizes[mode]] * 2,
+                f"Wrong 72B KV accounting in {name}")
+        # IQ reserves page zero. The allocator may pad the storage to 4 KiB.
+        required = active + 1 if mode == "fused" else active
+        for rank, pool in enumerate(arm["pool_reserved_bytes_by_rank"]):
+            pages, padding = divmod(pool, layers * width)
+            require(pages >= required and padding in (0, (-pages * layers * width) % 4096),
+                    f"Invalid 72B KV capacity in {name} on rank {rank}")
     baseline = arms["bf16-32k"]["effective_kv_bytes"]
     fused = arms["fused-32k"]["effective_kv_bytes"]
     correct = all(arm["hits"] == 2 and arm["formal_shapes"] == [SHAPE, SHAPE] for arm in arms.values())
@@ -170,6 +220,9 @@ def recompute(evidence):
         ruler = ruler_result(data["ruler"])
         latency = latency_result(data["e2e"])
         space = space_result(data["snapkv"])
+        sizes = kv_bytes(name)
+        require(all(row[2:] == [sizes["snapkv"], sizes["fused"]] for row in data["snapkv"]["requests"]),
+                f"Incorrect SnapKV or InQuant effective bytes for {name}")
         capacity = capacity_result(data["capacity"]) if name == ADDENDUM else {"passed": latency["input_32k_passed"]}
         cells = {task: item["passed"] for task, item in math.items()}
         cells.update(ruler_32k=ruler["passed"], input_32k=capacity["passed"],

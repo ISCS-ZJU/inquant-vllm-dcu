@@ -128,19 +128,48 @@ def packed_cache(mode, block=64, group=64):
     page = payload + 832 + block * 4 * (128 // group)
     layer = dict(name="model.layers.0.self_attn.attn", backend="CUSTOM", dtype="torch.uint8",
                  decode_mode="reference", tile=32, donor_backend="torch", direct_write=False,
-                 active_tokens=256, sealed_pages=256 // block, prefill_calls=9, decode_calls=12,
+                 active_tokens=256, peak_tokens=256, sealed_pages=256 // block, prefill_calls=9, decode_calls=12,
                  donor_policy="uniform" if mode == "uniform" else "min_error",
                  borrow_pairs=0 if mode == "uniform" else 16, value_group_size=group,
-                 shape=[5, 1, 1, page], page_bytes=page, page_payload_bytes=payload,
+                 shape=[5, 1, 1, page], strides=[page, page, page, 1], storage_offset_bytes=0,
+                 page_bytes=page, page_payload_bytes=payload,
                  page_metadata_bytes=page - payload, exact_bf16_reserved_bytes=(block + 4) * 512)
     return dict(worker="vllm_hcu.test", model_runner_v2=True, layers=[layer], block_size=block,
-                device="test", pool_reserved_bytes=5 * page, pool_pages=5, decode_workspace_bytes=0)
+                device="test", pool_reserved_bytes=5 * page, pool_pages=5, decode_workspace_bytes=0,
+                pool_descriptors=[dict(layers=[layer["name"]], size_bytes=5 * page)])
 
 
 def packed_memory(tokens, cache):
     from run_validation import effective_bytes
 
     return effective_bytes(cache, "reference", tokens)
+
+
+@pytest.mark.parametrize("defect", ["alias", "page_stride", "inner_stride", "missing"])
+def test_recheck_packed_views_from_legacy_descriptor(defect):
+    from compare_validation import check_memory
+    from run_validation import PASSKEY_PROTOCOL
+
+    cache = packed_cache("reference")
+    size = cache["pool_reserved_bytes"]
+    layer = dict(deepcopy(cache["layers"][0]), name="model.layers.1.self_attn.attn", storage_offset_bytes=size)
+    cache["layers"].append(layer)
+    cache["pool_reserved_bytes"] = 2 * size
+    cache["pool_descriptors"][0].update(layers=[r["name"] for r in cache["layers"]], size_bytes=2 * size)
+    row = dict(trial="check", prompt_tokens=255, output_tokens=2, memory=packed_memory(256, cache))
+    result = dict(config=dict(mode="reference", block_size=64), passkey_protocol=PASSKEY_PROTOCOL,
+                  cache=cache, requests=[row])
+    check_memory(result, (1, 128, 2))
+    if defect == "alias":
+        layer["storage_offset_bytes"] = 0
+    elif defect == "page_stride":
+        layer["strides"][0] //= 2
+    elif defect == "inner_stride":
+        layer["strides"][-1] = 0
+    else:
+        cache["pool_descriptors"].clear()
+    with pytest.raises((ValueError, RuntimeError), match="KV"):
+        check_memory(result, (1, 128, 2))
 
 
 def test_packed_page_zero_is_not_available_to_requests():
@@ -154,7 +183,7 @@ def test_packed_page_zero_is_not_available_to_requests():
     check_memory(result, (1, 128, 1))
     layer = cache["layers"][0]
     cache["pool_pages"] = layer["shape"][0] = 4
-    cache["pool_reserved_bytes"] = 4 * layer["page_bytes"]
+    cache["pool_reserved_bytes"] = cache["pool_descriptors"][0]["size_bytes"] = 4 * layer["page_bytes"]
     with pytest.raises(ValueError, match="capacity"):
         check_memory(result, (1, 128, 1))
 
@@ -247,6 +276,16 @@ def test_compare_rechecks_collective_evidence(tp, defect):
         check_ranks(result, caches, config)
 
 
+def test_missing_stream_and_single_delivery_are_not_timing_traces():
+    from compare_validation import check_timing_traces
+
+    single = dict(stream_updates=[dict(token_count=2, elapsed_s=1.5)])
+    result = dict(warmup_requests=[single], requests=[single, {}])
+    seen = {}
+    check_timing_traces(result, "bf16", seen)
+    assert not seen
+
+
 @pytest.mark.parametrize("mode,reference", [("fused", "reference"), ("uniform-fused", "uniform")])
 def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
         mode, reference, tmp_path, monkeypatch, capsys):
@@ -278,29 +317,40 @@ def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
     candidate["cache"]["layers"][0]["decode_mode"] = "fused"
     candidate["cache"]["decode_workspace_bytes"] = 512
     candidate["requests"][1].update(output_token_ids=[0, 2], answer_token_ids=[0, 2], text="123  ")
-    paths = []
-    capsys.readouterr()
-    for data in (control, candidate):
+    # Preserve the same E2E duration while assigning distinct two-update traces.
+    for index, row in enumerate(control["requests"] + control["warmup_requests"]
+                                + candidate["requests"] + candidate["warmup_requests"]):
+        row["ttft_s"] = row["stream_updates"][0]["elapsed_s"] = 1 + index / 32
+        row["mean_decode_s"] = 1.5 - row["ttft_s"]
+
+    def save(data):
         path = tmp_path / (data["config"]["mode"] + ".json")
         finish_validation(path, data)
         path.with_suffix(".log").write_text(
             "INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
             "INQUANT_SHUTDOWN_END\n" + capsys.readouterr().err, encoding="utf-8")
-        paths.append(str(path))
+        return str(path)
+
+    capsys.readouterr()
+    paths = [save(control), save(candidate)]
     monkeypatch.setattr(sys, "argv", ["compare_validation.py", "--model", str(tmp_path), *paths])
     main()
     assert f"1/2 vs {reference}" in capsys.readouterr().out
-    # A producer can emit incorrect data and a matching log digest. No partial table is valid.
+    # Re-sign each bad result with a matching log. No partial table is valid.
+    def reject(data, reason):
+        save(data)
+        with pytest.raises(SystemExit) as failure:
+            main()
+        captured = capsys.readouterr()
+        assert failure.value.code == 2 and not captured.out and reason in captured.err
+
+    for source in (control["requests"][0], candidate["requests"][0], candidate["warmup_requests"][1]):
+        altered = deepcopy(candidate)
+        for field in ("stream_updates", "ttft_s", "mean_decode_s"):
+            altered["requests"][1][field] = source[field]
+        reject(altered, "Repeated timing trace")
     candidate["requests"][-1]["memory"]["effective_kv_bytes"] -= 1
-    path = Path(paths[-1])
-    finish_validation(path, candidate)
-    path.with_suffix(".log").write_text(
-        "INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
-        "INQUANT_SHUTDOWN_END\n" + capsys.readouterr().err, encoding="utf-8")
-    with pytest.raises(SystemExit) as failure:
-        main()
-    captured = capsys.readouterr()
-    assert failure.value.code == 2 and not captured.out and "effective_kv_bytes" in captured.err
+    reject(candidate, "effective_kv_bytes")
     candidate["config"]["value_group_size"] = 32
     with pytest.raises(ValueError, match="value_group_size"):
         list(paired_requests(control, candidate))

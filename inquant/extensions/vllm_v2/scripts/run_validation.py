@@ -319,7 +319,8 @@ def check_pool(report, budget):
     pages, pool = report["pool_pages"], report["pool_reserved_bytes"]
     if type(pages) is not int or pages < 1 or type(pool) is not int:
         raise ValueError("Invalid KV pool dimensions")
-    if "pool_storages" in report:
+    # A single legacy descriptor still identifies which views share one allocation.
+    if "pool_storages" in report or len(report.get("pool_descriptors", [])) == 1:
         from inquant_vllm_v2.report import validate_pool_storage
 
         validate_pool_storage(report)
@@ -370,10 +371,8 @@ def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_le
                 or any(row["page_bytes"] != page_bytes for row in report["layers"])):
             raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
         check_pool(report, getattr(args, "kv_cache_memory_bytes", None))
-        if args.mode == "bf16" and "pool_storages" not in report:
-            from inquant_vllm_v2.report import validate_pool_storage
-
-            validate_pool_storage(report)
+        if "pool_storages" not in report and len(report.get("pool_descriptors", [])) != 1:
+            raise ValueError("Missing physical KV storage assignments")
 
 
 def start_counters(reports, mode):
@@ -428,9 +427,14 @@ def validate_execution(starts, reports, requests, args, kv_heads):
         raise ValueError("Missing per-rank head count for adaptive K")
     validate_counter_deltas(starts, reports, prefill=len(requests), decode=decodes,
                             page_heads=pages * kv_heads if adaptive else 0)
+    longest = max(lengths)
     for report in reports:
+        usable = (report["pool_pages"] - 1) * args.block_size
         for layer in report["layers"]:
             validate_dispatch(layer, args)
+            peak = layer.get("peak_tokens")
+            if type(peak) is not int or not longest <= peak <= usable:
+                raise ValueError(f"Worker peak cache length differs at {layer['name']}")
             if (layer["active_tokens"] != lengths[-1]
                     or layer["sealed_pages"] != lengths[-1] // args.block_size):
                 raise ValueError(f"Worker final cache length differs at {layer['name']}")

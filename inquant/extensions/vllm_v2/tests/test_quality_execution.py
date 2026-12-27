@@ -55,6 +55,7 @@ def cases(*lengths):
 def prediction(sample, slot, mode, tp=1):
     tokens = len(sample["input_ids"])
     row = dict(id=sample["id"], prompt_sha256=sample["prompt_sha256"], slot=slot, input_tokens=tokens,
+               request_id=f"quality-{slot}", response_prompt_sha256=sample["prompt_sha256"],
                max_new_tokens=8, output_token_ids=[1, 151645], output_tokens=2, finish_reason="stop",
                prediction=r"\boxed{3}", compressed_read_steps=0)
     if mode != "bf16":
@@ -70,6 +71,7 @@ def cache(mode, lengths, decode):
         sealed = sum(n // 64 for n in lengths)
         active = lengths[-1] if lengths else 0
         layer.update(page_bytes=7488, backend="CUSTOM", decode_mode=mode, dtype="torch.uint8", shape=[10, 1, 1, 7488],
+                     strides=[7488, 7488, 7488, 1], storage_offset_bytes=0,
                      tile=32, donor_backend="triton", direct_write=False,
                      active_tokens=active, sealed_pages=active // 64, peak_tokens=max(lengths, default=0),
                      prefill_calls=len(lengths), decode_calls=decode, donor_policy="min_error", borrow_pairs="adaptive",
@@ -80,6 +82,7 @@ def cache(mode, lengths, decode):
                                      "mean_mse": {"8": 1.0, "16": 0.0, "selected": 0.0}})
     return dict(worker="vllm_hcu.Mock", runner="test", model_runner_v2=True, pool_pages=10,
                 pool_reserved_bytes=layer["page_bytes"] * 10, block_size=64, device="DCU",
+                pool_storages=[dict(layers=[layer["name"]], size_bytes=layer["page_bytes"] * 10)],
                 pool_descriptors=[dict(layers=[layer["name"]], size_bytes=layer["page_bytes"] * 10)],
                 decode_workspace_bytes=512 if decode and mode == "fused" else 0, layers=[layer])
 
@@ -97,21 +100,24 @@ def corrupt_cache(report, defect):
     elif defect == "capacity":
         # The last request fits one usable page, the longest one needs two.
         report["pool_pages"] = 2
-        for view in report["layers"]:
+        for i, view in enumerate(report["layers"]):
             view["shape"][0] = 2
+            view["storage_offset_bytes"] = 2 * i * view["page_bytes"]
         report["pool_reserved_bytes"] = 2 * sum(view["page_bytes"] for view in report["layers"])
-        report["pool_descriptors"][0]["size_bytes"] = report["pool_reserved_bytes"]
+        for field in ("pool_storages", "pool_descriptors"):
+            report[field][0]["size_bytes"] = report["pool_reserved_bytes"]
     elif defect == "shape":
         layer["shape"][0] -= 1
 
 
 @pytest.fixture
-def checkpoint(monkeypatch, tmp_path):
+def checkpoint(monkeypatch, tmp_path, request):
     import run_quality as rq
 
     data = cases(65, 65, 4)
-    args = SimpleNamespace(model="fixture", mode="fused", tensor_parallel_size=1, start=0, stop=3,
-                           kv_cache_memory_bytes=2**20)
+    mode = getattr(request, "param", "fused")
+    args = SimpleNamespace(model="fixture", mode=mode, tensor_parallel_size=1, start=0, stop=3,
+                           kv_cache_memory_bytes=2**20, stop_token_ids=[151643, 151645])
     rq.quality_settings(args)
     log = SimpleNamespace(generated=[], workers=0, fail=None)
 
@@ -122,37 +128,57 @@ def checkpoint(monkeypatch, tmp_path):
 
         async def collective_rpc(self, name):
             if name == "inquant_v2_request_stats":
-                return [{}]
+                active = self.lengths[-1] if self.lengths else 0
+                return [dict(active_tokens=active, sealed_pages=active // 64,
+                             prefill_calls=len(self.lengths), decode_calls=len(self.lengths))]
             assert name == "inquant_v2_report"
             if self.lengths and log.fail == "crash":
                 raise RuntimeError("interrupted after the last insertion")
-            report = cache("fused", self.lengths, len(self.lengths))
+            report = cache(mode, self.lengths, len(self.lengths))
             second = deepcopy(report["layers"][0])
             second["name"] = "layer1"
+            second["storage_offset_bytes"] = report["pool_reserved_bytes"]
             report["layers"].append(second)
             report["pool_reserved_bytes"] *= 2
-            report["pool_descriptors"][0].update(layers=["layer0", "layer1"], size_bytes=report["pool_reserved_bytes"])
+            for field in ("pool_storages", "pool_descriptors"):
+                report[field][0].update(layers=["layer0", "layer1"], size_bytes=report["pool_reserved_bytes"])
             if self.lengths or log.fail == "capacity":
                 corrupt_cache(report, log.fail)
             if self.lengths and log.fail == "workspace":
                 report["decode_workspace_bytes"] = 0
             return [report]
 
+        async def generate(self, inputs, params, trial):
+            slot = int(trial.removeprefix("quality-"))
+            log.generated.append(slot)
+            if slot == log.fail:
+                raise RuntimeError("interrupted during generation")
+            prompt = inputs["prompt_token_ids"]
+            self.lengths.append(len(prompt) + 1)
+            output = SimpleNamespace(token_ids=[1, 151645], finish_reason="stop",
+                                     text="4" if log.fail == "text" else r"\boxed{3}")
+            reply = SimpleNamespace(request_id=trial, prompt_token_ids=list(prompt), finished=True, outputs=[output])
+            if slot == 1:
+                other = data["samples"][0]["input_ids"]
+                if log.fail in ("id", "swap"):
+                    reply.request_id = "quality-0"
+                if log.fail in ("prompt", "swap", "mutate"):
+                    reply.prompt_token_ids = list(other)
+                if log.fail in ("mutate", "input"):
+                    prompt[:] = other
+                if log.fail in ("request_id", "prompt_token_ids"):
+                    delattr(reply, log.fail)
+                if log.fail == "duplicate":
+                    yield reply
+            yield reply
+
         def shutdown(self):
             pass
 
-    async def generate(engine, args, case, slot, previous):
-        log.generated.append(slot)
-        if slot == log.fail:
-            raise RuntimeError("interrupted during generation")
-        engine.lengths.append(len(case["input_ids"]) + 1)
-        row = prediction(case, slot, args.mode)
-        if log.fail == "text":
-            row["prediction"] = "4"
-        return row, previous
-
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=SimpleNamespace))
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params",
+                        SimpleNamespace(RequestOutputKind=SimpleNamespace(FINAL_ONLY=1)))
     monkeypatch.setattr(rq, "create_engine", lambda *a, **kw: Engine())
-    monkeypatch.setattr(rq, "generate", generate)
     monkeypatch.setattr(rq, "tensor_parallel_shape", lambda *a: (1, 128, 2))
 
     def run(failure=None):
@@ -160,8 +186,72 @@ def checkpoint(monkeypatch, tmp_path):
         existing = rq.committed_slots(db, data["samples"], 0, 3)
         return asyncio.run(rq.run(args, data, db, existing, "verified_receipt", decoding()))
 
-    with closing(rq.open_shard(tmp_path / "test.db", {"mode": "fused"})) as db:
+    with closing(rq.open_shard(tmp_path / "test.db", {"mode": mode})) as db:
         yield run, db, log, data
+
+
+@pytest.mark.parametrize("checkpoint", ["bf16", "fused"], indirect=True)
+@pytest.mark.parametrize("fault", ["id", "prompt", "swap", "input", "mutate", "request_id", "prompt_token_ids",
+                                   "duplicate"])
+def test_wrong_response_rolls_back_the_batch(checkpoint, fault):
+    run, db, log, data = checkpoint
+    original = deepcopy(data)
+    with pytest.raises(RuntimeError, match="response"):
+        run(fault)
+    assert data == original and log.generated == [0, 1]
+    assert db.execute("SELECT count(*) FROM records").fetchone() == (0,)
+    assert db.execute("SELECT value FROM metadata WHERE key='verified_receipt'").fetchone() is None
+    assert run() == run()
+    assert log.generated == [0, 1, 0, 1, 2]
+    for slot, raw in db.execute("SELECT slot, row FROM records"):
+        row = json.loads(raw)
+        assert row["request_id"] == f"quality-{slot}"
+        assert row["response_prompt_sha256"] == fingerprint(original["samples"][slot]["input_ids"])
+
+
+def test_changed_frozen_input_is_rejected_before_submission(checkpoint):
+    run, db, log, data = checkpoint
+    data["samples"][0]["input_ids"][0] += 1
+    with pytest.raises(ValueError, match="Frozen prompt"):
+        run()
+    assert not log.generated
+
+
+def remove_binding(row):
+    del row["request_id"], row["response_prompt_sha256"]
+
+
+@pytest.mark.parametrize("fault", ["id", "unknown", "prompt", "request_id", "response_prompt_sha256", "missing"])
+def test_response_binding_is_checked_again_on_resume_and_pairing(checkpoint, fault):
+    from compare_quality import compare
+    from run_quality import batch_digest
+
+    run, db, log, data = checkpoint
+    payload = json.dumps(data).encode()
+    native, candidate = (arm(payload, mode, stop=3) for mode in ("bf16", "fused"))
+    receipt = run()
+    batch, = receipt["execution_batches"]
+    rows = [json.loads(r[0]) for r in db.execute("SELECT row FROM records ORDER BY slot")]
+    for records in (rows, candidate["records"]):
+        if fault == "id":
+            records[1]["request_id"] = records[0]["request_id"]
+        elif fault == "unknown":
+            records[1]["request_id"] = "quality-1-unrelated"
+        elif fault == "prompt":
+            records[1]["response_prompt_sha256"] = records[0]["response_prompt_sha256"]
+        elif fault == "missing":
+            remove_binding(records[1])
+        else:
+            del records[1][fault]
+    batch["sha256"] = batch_digest({"mode": "fused"}, batch, rows)
+    with db:
+        db.execute("UPDATE records SET row=? WHERE slot=1", (json.dumps(rows[1]),))
+        db.execute("UPDATE metadata SET value=? WHERE key='verified_receipt'", (json.dumps(receipt),))
+    with pytest.raises(ValueError, match="identity"):
+        run()
+    assert log.workers == 1
+    with pytest.raises(ValueError, match="identity"):
+        compare(payload, [exported(native)], [exported(candidate)], True, 0, allow_unbound=True)
 
 
 @pytest.mark.parametrize("failure", ["crash", "workspace"])
@@ -200,7 +290,7 @@ def test_bad_cache_state_cannot_be_saved_or_resumed(checkpoint, defect):
     from run_quality import batch_digest
 
     run, db, log, _ = checkpoint
-    with pytest.raises(ValueError, match="cache state|KV pages"):
+    with pytest.raises(ValueError, match="cache state|KV pages|allocation geometry"):
         run(defect)
     assert db.execute("SELECT count(*) FROM records").fetchone() == (0,)
     assert db.execute("SELECT value FROM metadata WHERE key='verified_receipt'").fetchone() is None
@@ -211,7 +301,7 @@ def test_bad_cache_state_cannot_be_saved_or_resumed(checkpoint, defect):
     batch["sha256"] = batch_digest({"mode": "fused"}, batch, rows)
     with db:
         db.execute("UPDATE metadata SET value=? WHERE key='verified_receipt'", (json.dumps(receipt),))
-    with pytest.raises(ValueError, match="cache state|KV pages"):
+    with pytest.raises(ValueError, match="cache state|KV pages|allocation geometry"):
         run()
     assert log.workers == 2
 
@@ -293,6 +383,34 @@ def exported(shard):
     return SimpleNamespace(read_bytes=lambda: json.dumps(shard).encode())
 
 
+def test_unbound_archive_requires_explicit_diagnostic_rescoring():
+    from compare_quality import compare
+
+    payload = json.dumps(cases(65, 65, 4)).encode()
+    a, b = (arm(payload, mode, stop=3) for mode in ("bf16", "fused"))
+    bound = compare(payload, [exported(a)], [exported(b)], False, 0)
+    assert bound["request_identity_verified"] and not bound["diagnostic_partial"]
+    for row in a["records"]:
+        remove_binding(row)
+    with pytest.raises(ValueError, match="protocols"):
+        compare(payload, [exported(a)], [exported(b)], False, 0, allow_unbound=True)
+    for row in b["records"]:
+        remove_binding(row)
+    for shard in (a, b):
+        for worker in shard["cache_by_rank"]:
+            del worker["pool_storages"]
+    with pytest.raises(ValueError, match="identity"):
+        compare(payload, [exported(a)], [exported(b)], True, 0)
+    archive = compare(payload, [exported(a)], [exported(b)], False, 0, allow_unbound=True)
+    assert archive["groups"] == bound["groups"]
+    assert archive["diagnostic_partial"] and not archive["execution_verified"]
+    assert not archive["request_identity_verified"]
+    # Diagnostic rescoring still requires a valid layout on every rank.
+    b["cache_by_rank"][-1]["layers"][0]["strides"][0] //= 2
+    with pytest.raises(ValueError, match="overlap"):
+        compare(payload, [exported(a)], [exported(b)], False, 0, allow_unbound=True)
+
+
 @pytest.mark.parametrize("length", [4, 63, 65])
 def test_quality_pair_reports_requests_without_compressed_history(length):
     from compare_quality import compare
@@ -315,7 +433,7 @@ def test_rehashed_quality_shard_must_fit_and_match_each_rank(defect):
     candidate["cache_by_rank"][1]["layers"][0]["peak_tokens"] = 128
     assert compare(payload, [exported(control)], [exported(candidate)], False, 0)["execution_verified"]
     corrupt_cache(candidate["cache_by_rank"][1], defect)
-    with pytest.raises(ValueError, match="cache state|KV pages"):
+    with pytest.raises(ValueError, match="cache state|KV pages|allocation geometry"):
         compare(payload, [exported(control)], [exported(candidate)], False, 0)
 
 
