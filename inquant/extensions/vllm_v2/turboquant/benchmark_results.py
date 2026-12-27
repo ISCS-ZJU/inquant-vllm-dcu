@@ -62,13 +62,15 @@ def check_launch(report, cfg, method):
 
 def check_layout(report, cfg, method, tokens):
     """Check each physical view, then derive per-rank KV bytes independently of request totals."""
+    from run_validation import check_pool
     from turboquant import WIDTH
 
+    check_pool(report, cfg.gib * 2**30)
     block, pages = report["block_size"], report["pool_pages"]
     tq = method in ("tq4", "tq3")
     # The TQ manager may combine two physical 64-token kernel blocks.
-    if (type(pages) is not int or block not in ((64, 128) if tq else (64,))
-            or pages * block < 32768):
+    usable = pages - 1 if method == "iq" else pages
+    if block not in ((64, 128) if tq else (64,)) or usable * block < 32768:
         raise ValueError("Unexpected 32K KV pool geometry")
     physical = pages * (block // 64)
     heads = cfg.kv_heads // cfg.tp

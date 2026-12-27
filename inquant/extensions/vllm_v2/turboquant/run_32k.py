@@ -80,6 +80,9 @@ def validation_args(model, block, method, weights, result):
 
 
 def plan(model, rounds, weights, output):
+    from verify_runtime import verify_benchmark
+
+    benchmark = verify_benchmark(RUNTIME)
     cfg = MODELS[model]
     jobs = []
     for block in rounds:
@@ -95,6 +98,7 @@ def plan(model, rounds, weights, output):
     return {
         "model": model, "parameters": cfg._asdict(), "rounds": rounds,
         "common_environment": ENV,
+        "benchmark_sha256": benchmark,
         "manifest_sha256": RUNTIME["models"][model]["manifest_sha256"],
         "jobs": jobs,
     }
@@ -117,6 +121,12 @@ def environment(method=None, overlay=None):
 
 
 def execute(spec, weights, output):
+    model = spec["model"]
+    rounds = spec["rounds"]
+    if (not rounds or tuple(rounds) != tuple(b for b in ROUNDS if b in rounds)
+            or spec != plan(model, rounds, weights, output)):
+        raise ValueError("Unexpected rounds, method order, launch arguments or benchmark identity")
+
     import turboquant
     from benchmark_results import audit, summarize
     from verify_runtime import verify_prompts
@@ -127,11 +137,6 @@ def execute(spec, weights, output):
     finally:
         sys.path.pop(0)
 
-    model = spec["model"]
-    rounds = spec["rounds"]
-    if (not rounds or tuple(rounds) != tuple(b for b in ROUNDS if b in rounds)
-            or spec != plan(model, rounds, weights, output)):
-        raise ValueError("Unexpected rounds, method order or launch arguments")
     output.mkdir(parents=True, exist_ok=False)
     (output / "plan.json").write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
     python = [sys.executable, "-B", "-u"]
@@ -153,6 +158,8 @@ def execute(spec, weights, output):
                                stdout=stream, stderr=subprocess.STDOUT)
             try:
                 result = load_result(output / f"{tag}.json", allow_legacy=False)
+                if result.get("benchmark_sha256") != spec["benchmark_sha256"]:
+                    raise ValueError("Missing or mismatched 32K benchmark identity")
                 if (result["build_sha256"] != expected_build or result.get("tokenizer_identity") != verifier.identity
                         or any(result["versions"].get(k) != RUNTIME["environment"][k]
                                for k in ("torch", "triton", "vllm", "vllm_hcu"))):
@@ -175,7 +182,7 @@ def execute(spec, weights, output):
             rows.setdefault(block, {})[method] = row
             print(f"  median E2E {row['median_e2e_s']:.6f} s", flush=True)
     summary = summarize(model, rows)
-    summary["prompt_sha256"] = inputs
+    summary.update(prompt_sha256=inputs, benchmark_sha256=spec["benchmark_sha256"])
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary["comparisons"], indent=2))
 

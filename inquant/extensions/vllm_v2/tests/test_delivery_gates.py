@@ -131,16 +131,45 @@ def packed_cache(mode, block=64, group=64):
                  active_tokens=256, sealed_pages=256 // block, prefill_calls=9, decode_calls=12,
                  donor_policy="uniform" if mode == "uniform" else "min_error",
                  borrow_pairs=0 if mode == "uniform" else 16, value_group_size=group,
-                 shape=[4, 1, 1, page], page_bytes=page, page_payload_bytes=payload,
+                 shape=[5, 1, 1, page], page_bytes=page, page_payload_bytes=payload,
                  page_metadata_bytes=page - payload, exact_bf16_reserved_bytes=(block + 4) * 512)
     return dict(worker="vllm_hcu.test", model_runner_v2=True, layers=[layer], block_size=block,
-                device="test", pool_reserved_bytes=4 * page, pool_pages=4, decode_workspace_bytes=0)
+                device="test", pool_reserved_bytes=5 * page, pool_pages=5, decode_workspace_bytes=0)
 
 
 def packed_memory(tokens, cache):
     from run_validation import effective_bytes
 
     return effective_bytes(cache, "reference", tokens)
+
+
+def test_packed_page_zero_is_not_available_to_requests():
+    from compare_validation import check_memory
+    from run_validation import PASSKEY_PROTOCOL
+
+    cache = packed_cache("reference")
+    row = dict(trial="tail", prompt_tokens=255, output_tokens=2, memory=packed_memory(256, cache))
+    result = dict(config=dict(mode="reference", block_size=64), passkey_protocol=PASSKEY_PROTOCOL,
+                  cache=cache, requests=[row])
+    check_memory(result, (1, 128, 1))
+    layer = cache["layers"][0]
+    cache["pool_pages"] = layer["shape"][0] = 4
+    cache["pool_reserved_bytes"] = 4 * layer["page_bytes"]
+    with pytest.raises(ValueError, match="capacity"):
+        check_memory(result, (1, 128, 1))
+
+
+@pytest.mark.parametrize("other", [None, "b" * 64, "invalid"])
+def test_ordinary_comparison_rejects_mixed_32k_programs(other):
+    from compare_validation import paired_requests
+
+    control = benchmark()
+    control["benchmark_sha256"] = "a" * 64
+    candidate = benchmark("fused")
+    if other is not None:
+        candidate["benchmark_sha256"] = other
+    with pytest.raises(ValueError, match="benchmark_sha256"):
+        list(paired_requests(control, candidate))
 
 
 def test_kv_pool_accepts_only_the_page_extent_or_aligned_storage():

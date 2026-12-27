@@ -10,7 +10,7 @@ from statistics import median
 from types import SimpleNamespace
 
 from run_validation import (
-    LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, make_prompt, method_label, passkey_result, passkey_stops,
+    LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, check_pool, make_prompt, method_label, passkey_result, passkey_stops,
     READABLE_PROTOCOLS, shutdown_issues, tensor_parallel_shape, token_vocabulary, tokenizer_identity,
     validate_execution, validate_rank_caches, validate_rank_probes, validate_worker_mode,
 )
@@ -106,8 +106,10 @@ def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=
         raise ValueError("Missing prompt lengths")
     if per_length is not None and (per_length < 1 or not warmups):
         raise ValueError("Missing warmup requests")
-    if "build_sha256" in result:
-        digest = result["build_sha256"]
+    for field in ("build_sha256", "benchmark_sha256"):
+        if field not in result:
+            continue
+        digest = result[field]
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("Invalid benchmark build identity")
     for r in rows:
@@ -168,7 +170,7 @@ def paired_requests(baseline, candidate):
     if a.get("tensor_parallel_size", 1) != b.get("tensor_parallel_size", 1):
         raise ValueError("Different tensor parallel sizes")
     for name in ("max_model_len", "timing_scope", "ignore_eos", "fixed_output_length", "build_sha256",
-                 "passkey_protocol", "passkey_stop_token_ids", "tokenizer_identity"):
+                 "benchmark_sha256", "passkey_protocol", "passkey_stop_token_ids", "tokenizer_identity"):
         if baseline.get(name) != candidate.get(name):
             raise ValueError(f"Different measured protocol: {name}")
     devices = lambda run: [cache["device"] for cache in worker_caches(run)]
@@ -284,8 +286,12 @@ class PasskeyVerifier:
 
 def check_turboquant(result, shape, log, query_heads):
     """Only the 32K benchmark produces TurboQuant results. Require the same proofs here."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "turboquant"))
+    benchmark = Path(__file__).resolve().parents[1] / "turboquant"
+    sys.path.insert(0, str(benchmark))
     try:
+        from verify_runtime import verify_benchmark
+
+        verify_benchmark(json.loads((benchmark / "runtime.json").read_bytes()))
         from benchmark_results import audit
         from run_32k import DTYPES, MODELS
 
@@ -297,20 +303,8 @@ def check_turboquant(result, shape, log, query_heads):
         if len(matches) != 1 or args["block_size"] != 64 or log is None:
             raise ValueError("Expected a supported 32K TurboQuant configuration and launch log")
         audit(result, matches[0], method, args["keys"], {}, {}, log=log)
-        for report in worker_caches(result):
-            check_pool(report, args["kv_cache_memory_bytes"])
     finally:
         sys.path.pop(0)
-
-
-def check_pool(report, budget):
-    # The backing storage can include padding to a 4 KiB boundary.
-    pages, pool = report["pool_pages"], report["pool_reserved_bytes"]
-    if type(pages) is not int or pages < 1 or type(pool) is not int:
-        raise ValueError("Invalid KV pool dimensions")
-    size = pages * sum(layer["page_bytes"] for layer in report["layers"])
-    if pool not in (size, (size + 4095) // 4096 * 4096) or (budget is not None and pool > budget):
-        raise ValueError("KV pool size differs from the allocated pages or exceeds its budget")
 
 
 def check_memory(result, shape):
@@ -351,7 +345,9 @@ def check_memory(result, shape):
         tokens = row["prompt_tokens"] + row["output_tokens"] - 1
         sealed, tail = divmod(tokens, block)
         active = sealed + bool(tail)
-        if tokens < 1 or any(active > report["pool_pages"] for report in reports):
+        # InQuant page mappings start at 1. Page zero cannot hold request data.
+        required = active if native else active + 1
+        if tokens < 1 or any(required > report["pool_pages"] for report in reports):
             raise ValueError(f"Request outside KV pool capacity: {row['trial']}")
         # Four exact sink tokens remain live alongside the unsealed tail.
         exact = layers * exact_token * (tokens if native else tail + (4 if sealed else 0))

@@ -9,7 +9,7 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B --round
 python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen2.5-72B-Instruct --dry-run
 ```
 
-`--dry-run` 只需 Python 标准库。命令将运行计划以 JSON 输出到终端，不加载模型、不检查 DCU，也不创建输出目录。查看 `jobs` 时，TQ4 和 TQ3 的 `--mode bf16` 用于初始化通用计时参数。[arm.py](arm.py) 在创建引擎前通过 `kv_cache_dtype` 指定实际的 KV 缓存格式，并设置解码分区数。四种方法的模型权重和计算类型均为 BF16。
+`--dry-run` 只需 Python 标准库。命令先核对本目录六份基准脚本的 SHA-256，再将运行计划以 JSON 输出到终端，不加载模型、不检查 DCU，也不创建输出目录。查看 `jobs` 时，TQ4 和 TQ3 的 `--mode bf16` 用于初始化通用计时参数。[arm.py](arm.py) 在创建引擎前通过 `kv_cache_dtype` 指定实际的 KV 缓存格式，并设置解码分区数。四种方法的模型权重和计算类型均为 BF16。
 
 ## 在海光 DCU 上运行
 
@@ -55,7 +55,7 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B \
 
 **InQuant_DCU** 使用安装包中的 [K4/V2 算子](../../../src/inquant/paged_kv/)和[分页注意力](../src/inquant_vllm_v2/paged_attention.py)。开启 `--share-adaptive-k` 且使用 Triton 选择通道时，编码与重建误差计算合并执行。融合解码在同一次内核调用中更新尾页。常规运行和四轮计时共用这些模块，无需设置额外的算子开关。
 
-运行前，脚本对照 [runtime.json](runtime.json) 检查仓库文件和安装包中的全部计时模块。如果安装包与源码不一致，请从本仓库重新安装后再运行。下方输出中的 `iq` 表示 InQuant_DCU。
+运行前，脚本对照 [runtime.json](runtime.json) 核对通用计时脚本、安装包中的算子与插件，以及四路基准的启动、引擎配置、探针、后端选择、汇总和预检脚本。每个子进程在加载模型前再次核对这些文件。如果文件不匹配，请确认各脚本来自同一次检出，并从该目录重新安装项目。下方输出中的 `iq` 表示 InQuant_DCU。
 
 **TurboQuant** 在首尾各两层保留 BF16 KV，其余层使用 TQ4 或 TQ3，并对 K 启用范数校正（NC）。[turboquant.py](turboquant.py) 为 TurboQuant 进程及其 Worker 创建 `vllm_hcu` 临时副本。副本只对指定 TurboQuant 缓存格式的层显式选择 vLLM 的 TurboQuant 后端，沿用 vLLM 的缓存写入与解码算子，无需修改已安装的插件。
 
@@ -63,11 +63,11 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B \
 
 ## 读取本地运行结果
 
-- `plan.json` 记录本次模型、参数、计划顺序和检查点清单摘要。
+- `plan.json` 记录本次模型、参数、计划顺序和检查点清单摘要。计划、各方法的结果和 `summary.json` 使用同一 `benchmark_sha256` 标识四路基准程序与设置。该摘要按 [runtime.json](runtime.json) 的完整内容计算，键名排序并去掉 JSON 分隔符旁的空格。每份结果另用 `build_sha256` 标识 `run_validation.py`、已安装的 InQuant 模块、模型配置和分词器。
 - 每轮每种方法在指定输出目录中生成一份日志和一份 JSON，例如 `h1-iq.log` 和 `h1-iq.json`。JSON 包括预热与计时请求、输入摘要、输出 token、逐个 token 的返回时间、Worker 报告和各卡显存分配记录。
 - 主进程核对每份 JSON 与日志中记录的 SHA-256、运行环境、构建信息和判答规则。它会用指定的检查点重建输入，按 [runtime.json](runtime.json) 中的摘要逐题核验，并检查 Qwen3 实际使用的对话模板。每个输出 token ID 都须有对应词条。口令取首个结束符之前的文本重新判定。
 - 主进程按计划核对轮次、方法顺序、输出路径和预热时的内核启动记录。不同组不能复用完全相同的计时时间戳序列。InQuant_DCU 的每卡每层在 2 次预热和 5 次计时中应累计新增 7 次预填充和 889 次解码。
-- 多卡运行时，主进程逐卡核对通信探针、设备分配、归约结果和本地 KV 头数。有效 KV 占用按每层的实际布局与有效 token 数重算。逐卡分配峰值须不低于请求开始和结束时的分配量，且等于开始时的分配量加上本次峰值增量。
+- 多卡运行时，主进程逐卡核对通信探针、设备分配、归约结果和本地 KV 头数。主进程按每层的实际布局与写入长度重算有效 KV 占用，再用池页数、各层页宽和存储对齐量核对每卡预留字节数。InQuant_DCU 的零号页不可用于存放请求数据。逐卡分配峰值须不低于请求开始和结束时的分配量，且等于开始时的分配量加上本次峰值增量。
 - `summary.json` 在所选轮次全部通过检查后生成。检查项还包括同一方法对重复输入的输出是否一致、每次请求是否依次返回 128 个 token、时间戳是否严格递增，以及吞吐量是否与输出长度和实测耗时一致。若命令返回非零状态，可查看本次输出目录中的日志。
 
 下表列出 `summary.json` 中的主要指标。每轮的时间指标均取 5 次计时请求的中位数。[计时范围](../DCU_DELIVERY_SUMMARY.md#32k-端到端耗时)

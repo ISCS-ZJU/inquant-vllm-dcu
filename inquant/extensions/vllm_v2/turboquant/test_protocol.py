@@ -29,6 +29,7 @@ def parse(monkeypatch, args):
 def test_plan_matches_recorded_arms(model, tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text("{}", encoding="utf-8")
     spec = run_32k.plan(model, run_32k.ROUNDS, tmp_path, tmp_path)
+    assert spec["benchmark_sha256"] == verify_runtime.benchmark_identity(run_32k.RUNTIME)
     with (ROOT / "evidence/measurements.csv").open(encoding="utf-8", newline="") as f:
         expected = {(row["round"], row["method"]) for row in csv.DictReader(f) if row["model"] == model}
     assert len(spec["jobs"]) == len(expected) == 16
@@ -144,6 +145,56 @@ def test_operator_hashes_cover_the_installed_sources(tmp_path, monkeypatch):
         verify_runtime.verify_source(config, installed=True)
 
 
+@pytest.mark.parametrize("script", sorted(verify_runtime.BENCHMARK_SCRIPTS))
+def test_mixed_32k_scripts_fail_before_model_loading(script, tmp_path, monkeypatch):
+    import arm
+
+    config = run_32k.RUNTIME
+    for name in verify_runtime.BENCHMARK_SCRIPTS:
+        (tmp_path / name).write_bytes((ROOT / name).read_bytes())
+    monkeypatch.setattr(verify_runtime, "HERE", tmp_path)
+    baseline = verify_runtime.verify_benchmark(config)
+    manifest = config["benchmark_scripts_sha256"].copy()
+    del manifest[script]
+    incomplete = dict(config, benchmark_scripts_sha256=manifest)
+    assert verify_runtime.benchmark_identity(incomplete) != baseline
+    with pytest.raises(ValueError, match="complete"):
+        verify_runtime.verify_source(incomplete)
+
+    (tmp_path / script).write_bytes(b"# mixed checkout")
+    with pytest.raises(ValueError, match=script):
+        verify_runtime.verify_source(config, installed=True)
+    with pytest.raises(ValueError, match=script):
+        run_32k.plan("Qwen2.5-7B-Instruct", ["h1"], tmp_path, tmp_path)
+    with pytest.raises(ValueError, match=script):
+        arm.main()
+
+
+def test_child_records_benchmark_identity_separately_from_build(tmp_path, monkeypatch):
+    import arm
+
+    model = "Qwen2.5-7B-Instruct"
+    cfg = run_32k.MODELS[model]
+    config = dict(model_type="qwen2", num_attention_heads=cfg.heads, num_key_value_heads=cfg.kv_heads,
+                  num_hidden_layers=cfg.layers, hidden_size=128 * cfg.heads)
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf8")
+    spec = run_32k.plan(model, ["h1"], tmp_path, tmp_path)
+    job = spec["jobs"][0]
+    monkeypatch.setattr(sys, "argv", ["arm.py", model, job["round"], job["method"], *job["args"]])
+    monkeypatch.setattr(arm, "verify_source", lambda config, installed: verify_runtime.verify_benchmark(config))
+    monkeypatch.setattr(run_validation, "runtime_versions", lambda: run_32k.RUNTIME["environment"])
+    monkeypatch.setattr(run_validation, "configure_runtime", lambda args: None)
+
+    async def benchmark(args):
+        return {"build_sha256": "a" * 64}
+
+    saved = {}
+    monkeypatch.setattr(run_validation, "benchmark", benchmark)
+    monkeypatch.setattr(run_validation, "finish_validation", lambda path, result: saved.update(result))
+    arm.main()
+    assert saved == {"build_sha256": "a" * 64, "benchmark_sha256": spec["benchmark_sha256"]}
+
+
 def test_method_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("INQUANT_V2_TILE", "16")
     monkeypatch.setenv("INQUANT_V2_AUDIT_PAGES", "1")
@@ -226,6 +277,7 @@ def test_qwen3_template_and_prompt_must_match_frozen_inputs(tmp_path):
 
 @pytest.mark.parametrize("defect,reason", [
     ("digest", "missing_or_mismatched_result"), ("missing", "missing_or_mismatched_result"),
+    ("benchmark", "32K benchmark identity"), ("no_benchmark", "32K benchmark identity"),
     ("protocol", "passkey protocol"), ("build", "benchmark build"), ("tokenizer", "tokenizer"),
     ("digit", "Decoded answer"), ("unknown", "Unmapped token"), ("prompt", "prompt differs"),
     ("rate", "output rate"), ("timing", "32K timing scope"), ("round", "Unexpected round"),
@@ -278,6 +330,7 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
         assert command[6] == "bf16"
         config = dict(vars(run_validation.arguments(command[7:])), audit_pages=False)
         data = dict(config=config, cache=cache, passkey_protocol=run_validation.PASSKEY_PROTOCOL,
+                    benchmark_sha256=spec["benchmark_sha256"],
                     passkey_stop_token_ids=[10], tokenizer_identity=dict(verifier.identity), build_sha256="a" * 64,
                     versions=run_32k.RUNTIME["environment"], max_model_len=32768, ignore_eos=True,
                     fixed_output_length=True, warmup_requests=[row(i, True) for i in range(2)],
@@ -295,6 +348,10 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
             del data["passkey_protocol"]
         elif defect == "build":
             data["build_sha256"] = "b" * 64
+        elif defect == "benchmark":
+            data["benchmark_sha256"] = "0" * 64
+        elif defect == "no_benchmark":
+            del data["benchmark_sha256"]
         elif defect == "tokenizer":
             data["tokenizer_identity"]["transformers"] = "unexpected"
         elif defect == "timing":
@@ -321,19 +378,20 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
     assert not (output / "summary.json").exists()
 
 
-def cache_report(cfg, method):
+def cache_report(cfg, method, *, iq_pages=513):
     from inquant.paged_kv.layout import PageLayout
     import turboquant
 
     heads = cfg.kv_heads // cfg.tp
     layers, size = [], 0
     block = 128 if method.startswith("tq") else 64
+    pages = iq_pages if method == "iq" else 32768 // block
     for i in range(cfg.layers):
         if method == "iq":
             width = PageLayout(64, heads, value_group_size=cfg.group).page_bytes
             payload = 64 * heads * 96
             layer = dict(backend="CUSTOM", dtype="torch.uint8", active_tokens=32767, sealed_pages=511,
-                         shape=[512, 1, 1, width], strides=[width, width, width, 1],
+                         shape=[pages, 1, 1, width], strides=[width, width, width, 1],
                          page_payload_bytes=payload, page_metadata_bytes=width - payload,
                          exact_bf16_reserved_bytes=68 * 4 * heads * 128)
         elif method.startswith("tq") and 2 <= i < cfg.layers - 2:
@@ -345,8 +403,8 @@ def cache_report(cfg, method):
                          strides=[128 * heads * 128, 64 * heads * 128, heads * 128, 128, 1])
         page = layer["strides"][0] * (block // 64) * (2 if layer["dtype"] == "torch.bfloat16" else 1)
         layers.append(dict(layer, name=f"model.layers.{i}.attn", storage_offset_bytes=size, page_bytes=page))
-        size += page * (32768 // block)
-    return dict(layers=layers, block_size=block, pool_pages=32768 // block, pool_reserved_bytes=size,
+        size += page * pages
+    return dict(layers=layers, block_size=block, pool_pages=pages, pool_reserved_bytes=size,
                 worker="vllm_hcu.test", model_runner_v2=True, decode_workspace_bytes=0)
 
 
@@ -361,6 +419,13 @@ def test_kv_geometry_matches_each_worker_and_rejects_wrong_layer(model, method):
     expected = compute(report, method, 32767)
     assert benchmark_results.check_layout(report, cfg, method, 32767) == expected
     assert expected["active_page_capacity_bytes"] != expected["effective_kv_bytes"]
+    if cfg.gib * 2**30 > report["pool_reserved_bytes"]:
+        with pytest.raises(ValueError, match="KV pool"):
+            benchmark_results.check_layout(dict(report, pool_reserved_bytes=cfg.gib * 2**30), cfg, method, 32767)
+    if method == "iq":
+        # Page zero is unavailable even though a 512-page allocation appears to fit 32K tokens.
+        with pytest.raises(ValueError, match="KV pool"):
+            benchmark_results.check_layout(cache_report(cfg, method, iq_pages=512), cfg, method, 32767)
     layer = report["layers"][0]
     if method.startswith("tq"):
         layer["backend"] = "TURBOQUANT"
@@ -469,6 +534,7 @@ def test_parent_rechecks_order_and_independent_samples(tmp_path, monkeypatch):
         args.mode = run_32k.DTYPES.get(method, args.mode)
         stream = [dict(elapsed_s=i + run_32k.METHODS.index(method)) for i in range(1, 129)]
         result = dict(config=dict(vars(args), audit_pages=False), passkey_protocol=run_validation.PASSKEY_PROTOCOL,
+                      benchmark_sha256=spec["benchmark_sha256"],
                       versions=run_32k.RUNTIME["environment"], tokenizer_identity={}, build_sha256="a" * 64,
                       requests=[dict(stream_updates=stream)] * 5)
         digest = run_validation.write_result(args.output, result)

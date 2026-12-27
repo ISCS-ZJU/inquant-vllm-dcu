@@ -10,6 +10,9 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 EXTENSION = HERE.parent
+BENCHMARK_SCRIPTS = {
+    "arm.py", "benchmark_results.py", "benchmark_worker.py", "run_32k.py", "turboquant.py", "verify_runtime.py",
+}
 SOURCES = {
     "inquant": EXTENSION.parents[1] / "src" / "inquant",
     "inquant_vllm_v2": EXTENSION / "src" / "inquant_vllm_v2",
@@ -32,7 +35,25 @@ def source_bytes(path, digest):
     return raw
 
 
+def benchmark_identity(config):
+    """Identify the frozen 32K program and settings separately from the installed build."""
+    canonical = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def verify_benchmark(config):
+    manifest = config.get("benchmark_scripts_sha256")
+    if not isinstance(manifest, dict) or manifest.keys() != BENCHMARK_SCRIPTS:
+        raise ValueError("Expected the complete 32K benchmark script manifest in runtime.json")
+    for name, expected in manifest.items():
+        source_bytes(HERE / name, expected)
+    return benchmark_identity(config)
+
+
 def verify_source(config, installed=False):
+    benchmark = verify_benchmark(config)
+    if set(config["scripts_sha256"]) != {"run_validation.py", "check_tensor_parallel.py", "compare_validation.py"}:
+        raise ValueError("Expected the complete shared script manifest in runtime.json")
     for name, expected in config["scripts_sha256"].items():
         source_bytes(EXTENSION / "scripts" / name, expected)
     for name, expected in config["modules_sha256"].items():
@@ -51,7 +72,8 @@ def verify_source(config, installed=False):
                 top, relative = name.split("/", 1)
                 if top == package:
                     source_bytes(Path(spec.origin).parent / relative, expected)
-    print("InQuant_DCU benchmark sources verified")
+    print("InQuant_DCU benchmark sources verified", benchmark)
+    return benchmark
 
 
 def verify_dcu(config):

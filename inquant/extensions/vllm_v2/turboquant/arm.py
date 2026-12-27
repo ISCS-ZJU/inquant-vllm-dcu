@@ -3,9 +3,15 @@ import asyncio
 import json
 import sys
 
-import run_validation as val
-from run_32k import DTYPES, MODELS, ROUNDS, RUNTIME, validation_args
+from run_32k import DTYPES, MODELS, ROOT, ROUNDS, RUNTIME, validation_args
+from verify_runtime import verify_source
 import turboquant
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import run_validation as val
+finally:
+    sys.path.pop(0)
 
 
 REPORTER = "benchmark_worker.BenchmarkReporter"
@@ -43,6 +49,7 @@ def install_engine(method, model):
 
 
 def main():
+    benchmark = verify_source(RUNTIME, installed=True)
     model, block, method = sys.argv[1:4]
     del sys.argv[1:4]
     args = val.arguments()
@@ -64,6 +71,7 @@ def main():
         args.mode = DTYPES[method]
     install_engine(method, cfg)
     result = asyncio.run(val.benchmark(args))
+    result["benchmark_sha256"] = benchmark
     val.finish_validation(args.output, result)
 
 

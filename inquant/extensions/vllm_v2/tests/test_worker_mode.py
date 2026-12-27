@@ -86,6 +86,102 @@ def test_fused_workspace_can_be_empty_before_decode_only(validation):
             val.validate_worker_mode(dict(data, decode_workspace_bytes=invalid), "fused")
 
 
+def native_report(caches, descs=None):
+    attention = sys.modules["vllm.model_executor.layers.attention"].Attention
+    context = {f"layer{i}": attention(impl=SimpleNamespace(), kv_cache=cache,
+                                     get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASH_ATTN"))
+               for i, cache in enumerate(caches)}
+    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=list(context))],
+                                   num_blocks=3, kv_cache_tensors=descs or [])
+    worker = MemoryReporter()
+    worker.model_runner = SimpleNamespace(kv_cache_config=cache_config)
+    worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context),
+                                         cache_config=SimpleNamespace(block_size=64), use_v2_model_runner=True)
+    return dict(worker.inquant_v2_report(), worker="vllm_hcu.test")
+
+
+@pytest.mark.parametrize("fault", ["layer", "page", "inner"])
+def test_native_views_must_not_alias_before_warmup(validation, fault):
+    pool = torch.zeros((2, 3, 2, 64, 1, 128), dtype=torch.bfloat16)
+    left, right = pool.unbind()
+    if fault == "layer":
+        right = pool.as_strided(right.shape, right.stride(), right.stride(0))
+        first, second = left[1], right[0]
+    elif fault == "page":
+        right = right.as_strided(right.shape, (right.stride(0) // 2, *right.stride()[1:]))
+        first, second = right[0, 1], right[1, 0]
+    else:
+        right = right.as_strided(right.shape, (*right.stride()[:-1], 0))
+        first, second = right[0, 0, 0, 0, 0], right[0, 0, 0, 0, 1]
+    second.fill_(11)
+    assert first.flatten()[0].item() == 11
+    with pytest.raises(RuntimeError, match="overlap"):
+        native_report([left, right])
+
+
+@pytest.mark.parametrize("layout", ["independent", "interleaved", "padded", "contiguous"])
+def test_native_storage_is_scoped_to_the_allocation(validation, layout):
+    val, _ = validation
+    pool = torch.empty((2, 3, 2, 64, 1, 128), dtype=torch.bfloat16)
+    if layout == "independent":
+        caches = [view.clone() for view in pool]
+    elif layout == "interleaved":
+        caches = pool.transpose(0, 1).contiguous().transpose(0, 1)
+    elif layout == "padded":
+        caches = torch.empty((2, pool.stride(0) + 2048), dtype=pool.dtype)[:, :-2048].view_as(pool)
+    else:
+        caches = pool
+    descs = []
+    if layout == "padded":
+        descs.append(SimpleNamespace(layers=["layer0", "layer1"], size=caches.untyped_storage().nbytes(),
+                                     layer_stride=caches.stride(0) * 2, block_stride=caches.stride(1) * 2, offset=0))
+    result = native_report(caches, descs)
+    val.check_pool(result, None)
+    stores = result["pool_storages"]
+    assert len(stores) == (2 if layout == "independent" else 1)
+    assert sum(s["size_bytes"] for s in stores) == result["pool_reserved_bytes"]
+    args = SimpleNamespace(mode="bf16", tensor_parallel_size=1, block_size=64)
+    val.validate_rank_caches([result], args, (1, 128, 2), check_execution=False)
+    with pytest.raises(ValueError, match="pool"):
+        val.check_pool(dict(result, pool_reserved_bytes=result["pool_reserved_bytes"] + 4096), None)
+    stores[0]["layers"].append("layer0")
+    with pytest.raises(ValueError, match="storage"):
+        val.validate_rank_caches([result], args, (1, 128, 2))
+
+
+@pytest.mark.parametrize("defect", ["layer", "page", "inner", "offset", "extent", "missing", "stride"])
+def test_recheck_bf16_views_from_legacy_descriptor(validation, defect):
+    from compare_validation import check_memory
+
+    val, _ = validation
+    pool = torch.empty((2, 3, 2, 64, 1, 128), dtype=torch.bfloat16)
+    desc = SimpleNamespace(layers=["layer0", "layer1"], size=pool.nbytes, layer_stride=pool.stride(0) * 2,
+                           block_stride=pool.stride(1) * 2, offset=0)
+    cache = native_report(pool, [desc])
+    del cache["pool_storages"]
+    row = dict(trial="check", prompt_tokens=127, output_tokens=2, memory=val.effective_bytes(cache, "bf16", 128))
+    data = dict(config=dict(mode="bf16", block_size=64), cache=cache, requests=[row],
+                passkey_protocol=val.PASSKEY_PROTOCOL)
+    check_memory(data, (1, 128, 2))
+    layer = cache["layers"][1]
+    if defect == "layer":
+        layer["storage_offset_bytes"] = layer["page_bytes"]
+    elif defect == "page":
+        layer["strides"][0] //= 2
+    elif defect == "inner":
+        layer["strides"][-1] = 0
+    elif defect == "offset":
+        layer["storage_offset_bytes"] = -2
+    elif defect == "extent":
+        layer["storage_offset_bytes"] += 2
+    elif defect == "missing":
+        cache["pool_descriptors"].clear()
+    else:
+        cache["pool_descriptors"][0]["block_stride_bytes"] //= 2
+    with pytest.raises((RuntimeError, ValueError)):
+        check_memory(data, (1, 128, 2))
+
+
 def test_native_bf16_has_no_inquant_decode_state(validation):
     val, report = validation
     data = report("reference")

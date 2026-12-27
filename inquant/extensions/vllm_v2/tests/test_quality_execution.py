@@ -63,7 +63,9 @@ def prediction(sample, slot, mode, tp=1):
 
 def cache(mode, requests, sealed, decode):
     layer = dict(name="layer0", page_bytes=32768, backend="FLASH_ATTN", dtype="torch.bfloat16")
-    if mode != "bf16":
+    if mode == "bf16":
+        layer.update(shape=[10, 2, 64, 1, 128], strides=[16384, 8192, 128, 128, 1], storage_offset_bytes=0)
+    else:
         layer.update(page_bytes=7488, backend="CUSTOM", decode_mode=mode, dtype="torch.uint8", shape=[10, 1, 1, 7488],
                      tile=32, donor_backend="triton", direct_write=False,
                      prefill_calls=requests, decode_calls=decode, donor_policy="min_error", borrow_pairs="adaptive",
@@ -74,6 +76,7 @@ def cache(mode, requests, sealed, decode):
                                      "mean_mse": {"8": 1.0, "16": 0.0, "selected": 0.0}})
     return dict(worker="vllm_hcu.Mock", runner="test", model_runner_v2=True, pool_pages=10,
                 pool_reserved_bytes=layer["page_bytes"] * 10, block_size=64, device="DCU",
+                pool_descriptors=[dict(layers=[layer["name"]], size_bytes=layer["page_bytes"] * 10)],
                 decode_workspace_bytes=512 if decode and mode == "fused" else 0, layers=[layer])
 
 

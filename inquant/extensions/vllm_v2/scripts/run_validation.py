@@ -314,6 +314,33 @@ def validate_rank_probes(probes, size):
         raise RuntimeError(f"Unexpected device placement or collective result: {probes}")
 
 
+def check_pool(report, budget):
+    # The backing storage can include padding to a 4 KiB boundary.
+    pages, pool = report["pool_pages"], report["pool_reserved_bytes"]
+    if type(pages) is not int or pages < 1 or type(pool) is not int:
+        raise ValueError("Invalid KV pool dimensions")
+    size = pages * sum(layer["page_bytes"] for layer in report["layers"])
+    if budget is not None and pool > budget:
+        raise ValueError("KV pool exceeds its budget")
+    if pool in (size, (size + 4095) // 4096 * 4096):
+        return
+    # A native layer can occupy a padded slot. Accept that footprint only if
+    # the actual layer offsets and the physical allocation both corroborate it.
+    descriptors = report.get("pool_descriptors", [])
+    stores = report.get("pool_storages", [])
+    layers = report["layers"]
+    if len(descriptors) == len(stores) == 1 and len(layers) > 1:
+        desc = descriptors[0]
+        stride = desc.get("layer_stride_bytes")
+        offsets = sorted(row["storage_offset_bytes"] for row in layers)
+        if (all(row["dtype"] == "torch.bfloat16" for row in layers)
+                and type(stride) is int and stride > 0 and stride % 4096 == 0
+                and pool == stride * len(layers) == desc["size_bytes"] == stores[0]["size_bytes"]
+                and offsets == [i * stride for i in range(len(layers))] and pool > size):
+            return
+    raise ValueError("KV pool size differs from the allocated pages")
+
+
 def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_legacy=False):
     if len(reports) != args.tensor_parallel_size:
         raise RuntimeError(f"Expected {args.tensor_parallel_size} worker cache reports")
@@ -331,6 +358,10 @@ def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_le
         if (len(report["layers"]) != layers
                 or any(row["page_bytes"] != page_bytes for row in report["layers"])):
             raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
+        if args.mode == "bf16":
+            from inquant_vllm_v2.report import validate_native_storage
+
+            validate_native_storage(report)
 
 
 def start_counters(reports, mode):

@@ -97,12 +97,12 @@
     "inquant_vllm_v2/__init__.py": "cce86a224d937ea7b0f01ce8f15feae3ce8771a162c3744fd6977f6f9db86f17",
     "inquant_vllm_v2/backend.py": "e98ebfbf50d18b6f3c226ecabec69b432ee13868ba0cc0384d2425ba319762e2",
     "inquant_vllm_v2/paged_attention.py": "69b83e1d0d745743e2ee015ee53a3cb13433a08fc6587dffd2c4d83d2c1bbd1f",
-    "inquant_vllm_v2/report.py": "55295110d89b10990c322580330b62fb8bdc0eb4f1ff679f0a532ac3d102128d"
+    "inquant_vllm_v2/report.py": "a2ddccb68e2f5eb4507efde7c2622fa4c0dbee88245783b772b4c66cb2d75b9e"
   },
   "scripts_sha256": {
     "check_tensor_parallel.py": "4877390aa0bcf4f943167124f614891846059094ee0a78d5c9f11d4f3d43694a",
-    "run_validation.py": "463ee21017763201849235731c9c46ca7bb15b71b628d934d4cf1791cc4803bf",
-    "compare_validation.py": "5da6336be57b9bb373d4086f563259d996dbf1ed7825bc978bef8cf9603574fe"
+    "run_validation.py": "059b8a5adb58ff597eb15e1c3b8b4ea42c9f88a0eada3f3a44410e0d19170b56",
+    "compare_validation.py": "7c936ca18b8d4c0177317b6d43a2e7807b71b12bfc85567c364f7628f187c3ab"
   },
   "prompt_sha256": {
     "qwen2": {
@@ -123,5 +123,13 @@
       "87264": "13fade8df101506761c28c649ee1ecb0beee102a5bbd1148aca8d059c7bd0b03",
       "96135": "4ac78f16a47721262990b3e2ea5b1d7f09d2129d6b80c4f37c22eabf92eca11c"
     }
+  },
+  "benchmark_scripts_sha256": {
+    "arm.py": "06b4b6d42a6a0857a4011354ed604eef9bab5595232db3496f9650e066c297cf",
+    "benchmark_results.py": "496846c2941bacc7434f73ac51193c393f71e8cd300026d3eb2967006dd14bf1",
+    "benchmark_worker.py": "c85be345707cfe06d3c3614ea97790e67b7795ab010807f19f6c63529c170085",
+    "run_32k.py": "2d9c5ba672e811ee24942f5ea11fed1c7e49f2204bb9120482a1c9bf1c85986e",
+    "turboquant.py": "3a41595923aa546034fc79bcea6bab1d76519757a365f730be071acd641363c9",
+    "verify_runtime.py": "12a3b54f5e505d885bebf96ba295cbbee9abf70543c937d5f3d9f8e0e7169929"
   }
 }
