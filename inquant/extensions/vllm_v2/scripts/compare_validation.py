@@ -4,20 +4,48 @@ import collections
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
 
 from run_validation import (
     LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, make_prompt, method_label, passkey_result, passkey_stops,
-    READABLE_PROTOCOLS, shutdown_issues, token_vocabulary, tokenizer_identity, validate_execution, validate_worker_mode,
+    READABLE_PROTOCOLS, shutdown_issues, tensor_parallel_shape, token_vocabulary, tokenizer_identity,
+    validate_execution, validate_rank_caches, validate_rank_probes, validate_worker_mode,
 )
 
 REFERENCES = {"fused": "reference", "uniform-fused": "uniform"}
+TURBOQUANT_MODES = ("turboquant_4bit_nc", "turboquant_3bit_nc")
 
 
 def worker_caches(result):
     return result["cache_by_rank"] if "cache_by_rank" in result else [result["cache"]]
+
+
+def check_ranks(result, reports, config):
+    tp = result["config"].get("tensor_parallel_size", 1)
+    if (type(tp) is not int or tp < 1 or not isinstance(reports, list) or len(reports) != tp
+            or ("cache" in result) != (tp == 1) or ("cache_by_rank" in result) != (tp > 1)):
+        raise ValueError("Missing or ambiguous rank reports")
+    if tp == 1:
+        return
+    probes = result.get("ranks")
+    if (not isinstance(probes, list) or len(probes) != tp
+            or any(not isinstance(p, dict) or any(type(p.get(k)) is not int
+                    for k in ("rank", "device_index", "world_size", "reduced")) for p in probes)):
+        raise ValueError("Missing or incomplete tensor parallel probes")
+    validate_rank_probes(probes, tp)
+    if not probes[0].get("backend") or any(p["backend"] != probes[0]["backend"] for p in probes):
+        raise ValueError("Missing or inconsistent collective backend")
+    heads = config["num_key_value_heads"]
+    if (heads % tp or type(result.get("kv_heads_per_rank")) is not int
+            or result["kv_heads_per_rank"] != heads // tp):
+        raise ValueError("KV heads per rank differ from the local checkpoint")
+    for rank, (probe, report) in enumerate(zip(probes, reports)):
+        if (probe["rank"] != rank or not probe.get("device")
+                or probe["device"] != report["device"]):
+            raise ValueError(f"Collective probe does not match Worker rank {rank}")
 
 
 def request_e2e_s(row):
@@ -232,10 +260,9 @@ class PasskeyVerifier:
                 raise ValueError(f"{mode}: checkpoint or tokenizer differs from the recorded run")
         check_protocol(result, tokenizer=self.tokenizer, vocabulary=self.vocabulary, allow_page_audit=allow_page_audit)
         reports = worker_caches(result)
-        if len(reports) != result["config"].get("tensor_parallel_size", 1):
-            raise ValueError(f"{mode}: missing rank reports")
+        check_ranks(result, reports, self.config)
         for report in reports:
-            if mode not in ("turboquant_4bit_nc", "turboquant_3bit_nc"):
+            if mode not in TURBOQUANT_MODES:
                 validate_worker_mode(report, mode, allow_legacy=legacy)
             if ("num_hidden_layers" in self.config
                     and len(report["layers"]) != self.config["num_hidden_layers"]):
@@ -255,12 +282,105 @@ class PasskeyVerifier:
                 raise ValueError(f"{mode}: inconsistent output rate for {row['trial']}")
 
 
-def check_answers(configs, model):
+def check_turboquant(result, shape, log, query_heads):
+    """Only the 32K benchmark produces TurboQuant results. Require the same proofs here."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "turboquant"))
+    try:
+        from benchmark_results import audit
+        from run_32k import DTYPES, MODELS
+
+        args = result["config"]
+        method = {mode: key for key, mode in DTYPES.items()}[args["mode"]]
+        matches = [cfg for cfg in MODELS.values()
+                   if cfg.tp == args["tensor_parallel_size"] and cfg.heads == query_heads
+                   and shape == (cfg.kv_heads // cfg.tp, 128, cfg.layers)]
+        if len(matches) != 1 or args["block_size"] != 64 or log is None:
+            raise ValueError("Expected a supported 32K TurboQuant configuration and launch log")
+        audit(result, matches[0], method, args["keys"], {}, {}, log=log)
+        for report in worker_caches(result):
+            check_pool(report, args["kv_cache_memory_bytes"])
+    finally:
+        sys.path.pop(0)
+
+
+def check_pool(report, budget):
+    # The backing storage can include padding to a 4 KiB boundary.
+    pages, pool = report["pool_pages"], report["pool_reserved_bytes"]
+    if type(pages) is not int or pages < 1 or type(pool) is not int:
+        raise ValueError("Invalid KV pool dimensions")
+    size = pages * sum(layer["page_bytes"] for layer in report["layers"])
+    if pool not in (size, (size + 4095) // 4096 * 4096) or (budget is not None and pool > budget):
+        raise ValueError("KV pool size differs from the allocated pages or exceeds its budget")
+
+
+def check_memory(result, shape):
+    """Derive KV use from the checkpoint and validated page layout, before taking medians."""
+    args = SimpleNamespace(**result["config"])
+    args.tensor_parallel_size = tp = getattr(args, "tensor_parallel_size", 1)
+    reports = worker_caches(result)
+    block = args.block_size
+    if type(block) is not int or block not in (64, 128, 256):
+        raise ValueError("Invalid KV block size")
+    validate_rank_caches(reports, args, shape, allow_legacy=result["passkey_protocol"] != PASSKEY_PROTOCOL)
+    heads, dim, layers = shape
+    native = args.mode == "bf16"
+    exact_token = heads * dim * 4
+    payload = 0 if native else block * heads * dim * 6 // 8
+    # validate_rank_caches checked each layer's page size against BF16 or PageLayout.
+    page = reports[0]["layers"][0]["page_bytes"]
+    for report in reports:
+        pages = report["pool_pages"]
+        check_pool(report, getattr(args, "kv_cache_memory_bytes", None))
+        if report["block_size"] != block or len({layer["name"] for layer in report["layers"]}) != layers:
+            raise ValueError("Invalid KV block size or duplicate layer")
+        for layer in report["layers"]:
+            if native:
+                dims = layer["shape"]
+                if (not dims or any(type(n) is not int or n < 1 for n in dims)
+                        or math.prod(dims) * 2 != pages * page
+                        or (layer["backend"] == "FLASH_ATTN" and dims[-2:] != [heads, dim])
+                        or (getattr(args, "native_backend", None) and layer["backend"] != args.native_backend)):
+                    raise ValueError("Incorrect native BF16 allocation")
+            elif (layer["shape"][0] != pages or layer["page_payload_bytes"] != payload
+                  or layer["page_metadata_bytes"] != page - payload
+                  or layer["exact_bf16_reserved_bytes"] != (block + 4) * exact_token):
+                raise ValueError("Incorrect packed KV allocation")
+
+    for row in result["requests"]:
+        # The last sampled token has not passed through attention yet.
+        tokens = row["prompt_tokens"] + row["output_tokens"] - 1
+        sealed, tail = divmod(tokens, block)
+        active = sealed + bool(tail)
+        if tokens < 1 or any(active > report["pool_pages"] for report in reports):
+            raise ValueError(f"Request outside KV pool capacity: {row['trial']}")
+        # Four exact sink tokens remain live alongside the unsealed tail.
+        exact = layers * exact_token * (tokens if native else tail + (4 if sealed else 0))
+        packed = 0 if native else layers * sealed
+        expected = dict(compressed_payload_bytes=packed * payload,
+                        compressed_metadata_bytes=packed * (page - payload),
+                        exact_bf16_live_bytes=exact, effective_kv_bytes=exact + packed * page,
+                        active_page_capacity_bytes=layers * active * page)
+        ranks = row["memory_by_rank"] if tp > 1 else [row["memory"]]
+        if not isinstance(ranks, list) or len(ranks) != tp:
+            raise ValueError(f"Invalid per-rank KV coverage: {row['trial']}")
+        for field, value in expected.items():
+            total = row["memory"][field]
+            if (type(total) is not int or total != tp * value
+                    or any(type(rank[field]) is not int or rank[field] != value for rank in ranks)):
+                raise ValueError(f"{args.mode}: inconsistent {field} for {row['trial']}")
+
+
+def check_answers(configs, model, logs):
     if model is None:
         model = Path(next(iter(configs.values()))["config"]["model"])
     verifier = PasskeyVerifier(model)
-    for result in configs.values():
+    for mode, result in configs.items():
         verifier.check(result)
+        shape = tensor_parallel_shape(model, result["config"].get("tensor_parallel_size", 1))
+        if mode in TURBOQUANT_MODES:
+            check_turboquant(result, shape, logs[mode], verifier.config["num_attention_heads"])
+        else:
+            check_memory(result, shape)
 
 
 def main():
@@ -270,16 +390,19 @@ def main():
     parser.add_argument("--decode-breakdown", action="store_true",
                         help="Report delivered-token intervals at page boundaries and ordinary steps")
     args = parser.parse_args()
-    configs = {}
+    configs, logs = {}, {}
     for path in args.results:
         try:
             result = load_result(path)
+            mode = result["config"]["mode"]
+            if not isinstance(mode, str):
+                raise ValueError("Invalid mode")
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             parser.error(str(error))
-        mode = result["config"]["mode"]
         if mode in configs:
             parser.error(f"Duplicate mode {mode}")
         configs[mode] = result
+        logs[mode] = path.with_suffix(".log")
     baseline = configs.get("bf16")
     if baseline is None:
         for mode, reference in REFERENCES.items():
@@ -289,8 +412,8 @@ def main():
         else:
             parser.error("Include BF16 or a reference/fused or uniform/uniform-fused pair")
     try:
-        check_answers(configs, args.model)
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        check_answers(configs, args.model, logs)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, ImportError) as error:
         parser.error(str(error))
     table, decode_rows = [], []
     table.append("| mode | input | TTFT ms | decode ms/token | E2E ms | output tok/s | effective KV MiB | active pages MiB | pool MiB | passkey | exact output vs reference |")

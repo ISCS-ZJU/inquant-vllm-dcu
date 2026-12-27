@@ -123,6 +123,101 @@ def test_page_audit_does_not_count_as_a_timing_run():
             list(paired_requests(baseline, candidate))
 
 
+def packed_cache(mode, block=64, group=64):
+    payload = block * 96
+    page = payload + 832 + block * 4 * (128 // group)
+    layer = dict(name="model.layers.0.self_attn.attn", backend="CUSTOM", dtype="torch.uint8",
+                 decode_mode="reference", tile=32, donor_backend="torch", direct_write=False,
+                 active_tokens=256, sealed_pages=256 // block, prefill_calls=9, decode_calls=12,
+                 donor_policy="uniform" if mode == "uniform" else "min_error",
+                 borrow_pairs=0 if mode == "uniform" else 16, value_group_size=group,
+                 shape=[4, 1, 1, page], page_bytes=page, page_payload_bytes=payload,
+                 page_metadata_bytes=page - payload, exact_bf16_reserved_bytes=(block + 4) * 512)
+    return dict(worker="vllm_hcu.test", model_runner_v2=True, layers=[layer], block_size=block,
+                device="test", pool_reserved_bytes=4 * page, pool_pages=4, decode_workspace_bytes=0)
+
+
+def packed_memory(tokens, cache):
+    from run_validation import effective_bytes
+
+    return effective_bytes(cache, "reference", tokens)
+
+
+def test_kv_pool_accepts_only_the_page_extent_or_aligned_storage():
+    from compare_validation import check_pool
+
+    cache = packed_cache("reference")
+    size = cache["pool_reserved_bytes"]
+    aligned = (size + 4095) // 4096 * 4096
+    for pool in (size, aligned):
+        cache["pool_reserved_bytes"] = pool
+        check_pool(cache, aligned)
+    with pytest.raises(ValueError, match="pool"):
+        check_pool(cache, aligned - 1)
+    cache["pool_reserved_bytes"] -= 1
+    with pytest.raises(ValueError, match="pool"):
+        check_pool(cache, aligned)
+
+
+@pytest.mark.parametrize("block,group", [(64, 64), (128, 32), (256, 64)])
+@pytest.mark.parametrize("defect", ["capacity", "bf16", "last_rank", "component", "page", "exact"])
+def test_kv_comparison_checks_every_request_and_rank(block, group, defect):
+    from compare_validation import check_memory
+    from run_validation import PASSKEY_PROTOCOL
+
+    cache = packed_cache("reference", block, group)
+    result = dict(config=dict(mode="reference", tensor_parallel_size=2, block_size=block, value_group_size=group),
+                  passkey_protocol=PASSKEY_PROTOCOL, cache_by_rank=[cache, deepcopy(cache)], requests=[])
+    for tokens in (block - 1, block, block + 1):
+        rank = packed_memory(tokens, cache)
+        result["requests"].append(dict(trial=str(tokens), prompt_tokens=tokens - 1, output_tokens=2,
+                                       memory_by_rank=[rank, rank.copy()],
+                                       memory={k: v * 2 for k, v in rank.items()}))
+    shape = (1, 128, 1)
+    check_memory(result, shape)
+    row = result["requests"][-1]
+    if defect == "last_rank":
+        row["memory_by_rank"][-1]["effective_kv_bytes"] += 1
+    elif defect == "component":
+        row["memory"]["compressed_metadata_bytes"] += 1
+    elif defect in ("page", "exact"):
+        field = "page_payload_bytes" if defect == "page" else "exact_bf16_reserved_bytes"
+        cache["layers"][0][field] += 1
+    else:
+        for memory in [row["memory"], *row["memory_by_rank"]]:
+            memory["effective_kv_bytes"] = (memory["active_page_capacity_bytes"] if defect == "capacity"
+                                            else (block + 1) * 512 * (2 if memory is row["memory"] else 1))
+    with pytest.raises(ValueError):
+        check_memory(result, shape)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("defect", ["absent", "short", "device", "reduced", "heads", "order"])
+def test_compare_rechecks_collective_evidence(tp, defect):
+    from compare_validation import check_ranks
+
+    config = dict(num_key_value_heads=8)
+    probes = [dict(rank=i, world_size=tp, device_index=i, device="test", backend="nccl",
+                   reduced=tp * (tp + 1) // 2) for i in range(tp)]
+    caches = [dict(device="test") for _ in probes]
+    result = dict(config=dict(tensor_parallel_size=tp), cache_by_rank=caches, ranks=probes, kv_heads_per_rank=8 // tp)
+    check_ranks(result, caches, config)
+    if defect == "absent":
+        del result["ranks"]
+    elif defect == "short":
+        probes.pop()
+    elif defect == "order":
+        probes.reverse()
+    elif defect == "heads":
+        result["kv_heads_per_rank"] += 1
+    elif defect == "device":
+        probes[-1]["device_index"] = 0
+    else:
+        probes[-1]["reduced"] -= 1
+    with pytest.raises((RuntimeError, ValueError)):
+        check_ranks(result, caches, config)
+
+
 @pytest.mark.parametrize("mode,reference", [("fused", "reference"), ("uniform-fused", "uniform")])
 def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
         mode, reference, tmp_path, monkeypatch, capsys):
@@ -133,19 +228,19 @@ def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
 
     raw = Tokenizer(models.WordLevel({"123": 0, "<eos>": 1, " ": 2, "<unk>": 3}, unk_token="<unk>"))
     PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>").save_pretrained(tmp_path)
-    (tmp_path / "config.json").write_text('{"eos_token_id": 1}')
+    (tmp_path / "config.json").write_text(json.dumps(dict(
+        eos_token_id=1, num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1, hidden_size=128)))
 
     control = benchmark(reference)
     control["config"]["keys"] = [123]
     verifier = PasskeyVerifier(tmp_path)
     control.update(passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=[1],
                    tokenizer_identity=verifier.identity)
-    control["execution_start"] = [{"layer0": [5, 8, 0]}]
-    layer = dict(name="layer0", backend="CUSTOM", dtype="torch.uint8", decode_mode="reference",
-                 tile=32, donor_backend="torch", direct_write=False, active_tokens=256, sealed_pages=4,
-                 prefill_calls=9, decode_calls=12,
-                 donor_policy="uniform" if reference == "uniform" else "min_error")
-    control["cache"].update(layers=[layer], decode_workspace_bytes=0)
+    cache = packed_cache(reference)
+    control["cache"] = cache
+    control["execution_start"] = [{cache["layers"][0]["name"]: [5, 8, 0]}]
+    for row in control["requests"]:
+        row["memory"] = packed_memory(256, cache)
     for row in control["requests"] + control["warmup_requests"]:
         row.update(output_token_ids=[0, 1], answer_token_ids=[0], answer_before_eos="123",
                    text="123", finish_reason="length", prompt_sha256=verifier.prompt_hash(255, 123))
@@ -166,6 +261,17 @@ def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
     monkeypatch.setattr(sys, "argv", ["compare_validation.py", "--model", str(tmp_path), *paths])
     main()
     assert f"1/2 vs {reference}" in capsys.readouterr().out
+    # A producer can emit incorrect data and a matching log digest. No partial table is valid.
+    candidate["requests"][-1]["memory"]["effective_kv_bytes"] -= 1
+    path = Path(paths[-1])
+    finish_validation(path, candidate)
+    path.with_suffix(".log").write_text(
+        "INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
+        "INQUANT_SHUTDOWN_END\n" + capsys.readouterr().err, encoding="utf-8")
+    with pytest.raises(SystemExit) as failure:
+        main()
+    captured = capsys.readouterr()
+    assert failure.value.code == 2 and not captured.out and "effective_kv_bytes" in captured.err
     candidate["config"]["value_group_size"] = 32
     with pytest.raises(ValueError, match="value_group_size"):
         list(paired_requests(control, candidate))

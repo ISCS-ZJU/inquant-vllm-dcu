@@ -372,6 +372,48 @@ def test_kv_geometry_matches_each_worker_and_rejects_wrong_layer(model, method):
         benchmark_results.check_layout(report, cfg, method, 32767)
 
 
+@pytest.mark.parametrize("method", run_32k.DTYPES)
+def test_ordinary_comparison_checks_turboquant_identity_and_each_request(method, tmp_path):
+    from compare_validation import check_turboquant
+    import turboquant
+
+    cfg = run_32k.MODELS["Qwen2.5-7B-Instruct"]
+    shape = (cfg.kv_heads, 128, cfg.layers)
+    mode, splits = run_32k.DTYPES[method], getattr(cfg, method)
+    launch = dict(bits=int(method[2]), value_bits=int(method[2]), nc=1, splits=splits, tile=4,
+                  grid=[1, cfg.heads, splits], workspace=[1, cfg.heads, splits, 129], restored=True)
+    log = tmp_path / "run.log"
+    log.write_text(f"WARM_LAUNCH {launch}\n", encoding="utf8")
+    cache = cache_report(cfg, method)
+    cache["launch_probe"] = dict(tq=[splits] * (cfg.layers - 4), iq=[], warm_launch=launch)
+    cache["device_memory_peak_allocated_bytes"] = 2**31
+    snapshot = dict(allocated_bytes=2**31, reserved_bytes=2**31, peak_allocated_bytes=2**31, peak_reserved_bytes=2**31)
+    keys = run_32k.KEYS["h"]
+    stream = [dict(token_count=1, elapsed_s=i) for i in range(1, 129)]
+    rows = [dict(passkey=key, prompt_sha256=f"{key:064x}", prompt_tokens=32640, output_tokens=128,
+                 correct=True, output_token_ids=list(range(128)), stream_updates=stream, ttft_s=1,
+                 e2e_s=128, mean_decode_s=1, output_tokens_per_s=1,
+                 allocator_memory=run_validation.allocator_peak(snapshot, snapshot),
+                 memory=turboquant.effective_bytes(cache, mode, 32767)) for key in keys]
+    config = dict(mode=mode, keys=keys, tensor_parallel_size=cfg.tp, block_size=64, platform="dcu",
+                  kv_cache_memory_bytes=cfg.gib * 2**30)
+    result = dict(config=config, cache=cache, max_model_len=32768, ignore_eos=True, fixed_output_length=True,
+                  timing_scope=benchmark_results.TIMING_SCOPE, warmup_requests=rows[:2], requests=rows)
+    check_turboquant(result, shape, log, cfg.heads)
+
+    # Even a matching launch record cannot turn a BF16 allocation into TurboQuant.
+    native = dict(cache_report(cfg, "bf16"), launch_probe=cache["launch_probe"])
+    with pytest.raises(ValueError, match="KV layout"):
+        check_turboquant(dict(result, cache=native), shape, log, cfg.heads)
+    rows[-1]["memory"]["effective_kv_bytes"] += 1
+    with pytest.raises(ValueError, match="per-rank KV"):
+        check_turboquant(result, shape, log, cfg.heads)
+    rows[-1]["memory"]["effective_kv_bytes"] -= 1
+    log.write_text("", encoding="utf8")
+    with pytest.raises(ValueError, match="Missing warmup launch"):
+        check_turboquant(result, shape, log, cfg.heads)
+
+
 def test_log_must_confirm_one_warm_launch_per_rank(tmp_path):
     log = tmp_path / "h1-iq.log"
     launch = {"tile": 16, "restored": True}
