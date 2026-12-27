@@ -166,10 +166,13 @@ def validate_batch(args, shape, batch, rows):
     # Still check allocations, layer counts and every request that did execute.
     packed = args.mode != "bf16"
     decodes = sum(row["output_tokens"] - 1 for row in rows)
+    lengths = [row["input_tokens"] + row["output_tokens"] - 1 for row in rows]
+    longest = max(lengths)
+    active_pages = (longest + block - 1) // block
     sealed = 0
-    for row in rows:
+    for row, length in zip(rows, lengths, strict=True):
         prompt, output = row["input_tokens"], row["output_tokens"]
-        pages = (prompt + output - 1) // block
+        pages = length // block
         steps = read_steps(prompt, output, block) if packed else 0
         if (not isinstance(row["prediction"], str) or type(row["compressed_read_steps"]) is not int
                 or row["compressed_read_steps"] != steps
@@ -183,14 +186,25 @@ def validate_batch(args, shape, batch, rows):
     if packed:
         validate_counter_deltas(starts, reports, prefill=len(rows), decode=decodes,
                                 page_heads=sealed * shape[0] if args.borrow_pairs == "adaptive" else 0)
-    for report in reports:
+    for rank, report in enumerate(reports):
         names = {layer["name"] for layer in report["layers"]}
         if (not report["device"] or report["block_size"] != block or len(names) != shape[2]
                 or any(not layer["backend"] for layer in report["layers"])
                 or report["pool_pages"] <= 0 or report["pool_reserved_bytes"] <= 0):
             raise ValueError("Inconsistent Worker placement or layer inventory")
+        # Compressed pages use physical indices 1 through pool_pages - 1.
+        usable = report["pool_pages"] - 1 if packed else report["pool_pages"]
+        if active_pages > usable:
+            raise ValueError(f"Quality batch needs {active_pages} KV pages on rank {rank}, only {usable} usable")
         if not packed:
             continue
+        # The peak spans the Worker's lifetime, but the live cache belongs to the last request.
+        for layer in report["layers"]:
+            if (layer["shape"][0] != report["pool_pages"]
+                    or any(type(layer.get(k)) is not int for k in ("active_tokens", "sealed_pages", "peak_tokens"))
+                    or layer["active_tokens"] != lengths[-1] or layer["sealed_pages"] != lengths[-1] // block
+                    or not longest <= layer["peak_tokens"] <= usable * block):
+                raise ValueError(f"Inconsistent quality cache state on rank {rank}, layer {layer['name']}")
         if args.mode == "fused" and decodes and report["decode_workspace_bytes"] <= 0:
             raise ValueError("Missing fused decode workspace")
         if args.borrow_pairs == "adaptive" and sealed and not decodes:

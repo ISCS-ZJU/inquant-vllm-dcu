@@ -10,7 +10,7 @@ from statistics import median
 from types import SimpleNamespace
 
 from run_validation import (
-    LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, check_pool, make_prompt, method_label, passkey_result, passkey_stops,
+    LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, make_prompt, method_label, passkey_result, passkey_stops,
     READABLE_PROTOCOLS, shutdown_issues, tensor_parallel_shape, token_vocabulary, tokenizer_identity,
     validate_execution, validate_rank_caches, validate_rank_probes, validate_worker_mode,
 )
@@ -324,7 +324,6 @@ def check_memory(result, shape):
     page = reports[0]["layers"][0]["page_bytes"]
     for report in reports:
         pages = report["pool_pages"]
-        check_pool(report, getattr(args, "kv_cache_memory_bytes", None))
         if report["block_size"] != block or len({layer["name"] for layer in report["layers"]}) != layers:
             raise ValueError("Invalid KV block size or duplicate layer")
         for layer in report["layers"]:

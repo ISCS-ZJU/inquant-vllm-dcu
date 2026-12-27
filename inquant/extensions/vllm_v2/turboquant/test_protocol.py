@@ -145,6 +145,19 @@ def test_operator_hashes_cover_the_installed_sources(tmp_path, monkeypatch):
         verify_runtime.verify_source(config, installed=True)
 
 
+def test_missing_worker_module_stops_preflight_plan_and_child(monkeypatch):
+    import arm
+
+    monkeypatch.delitem(run_32k.RUNTIME["modules_sha256"], "inquant_vllm_v2/report.py")
+    monkeypatch.setattr(sys, "argv", ["run_32k.py", "--model", "Qwen2.5-7B-Instruct", "--dry-run"])
+    with pytest.raises(ValueError, match="module manifest"):
+        verify_runtime.verify_source(run_32k.RUNTIME, installed=True)
+    with pytest.raises(ValueError, match="module manifest"):
+        run_32k.main()
+    with pytest.raises(ValueError, match="module manifest"):
+        arm.main()
+
+
 @pytest.mark.parametrize("script", sorted(verify_runtime.BENCHMARK_SCRIPTS))
 def test_mixed_32k_scripts_fail_before_model_loading(script, tmp_path, monkeypatch):
     import arm
@@ -378,14 +391,16 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
     assert not (output / "summary.json").exists()
 
 
-def cache_report(cfg, method, *, iq_pages=513):
+def cache_report(cfg, method, *, pages=None):
     from inquant.paged_kv.layout import PageLayout
     import turboquant
 
     heads = cfg.kv_heads // cfg.tp
     layers, size = [], 0
     block = 128 if method.startswith("tq") else 64
-    pages = iq_pages if method == "iq" else 32768 // block
+    if pages is None:
+        pages = 513 if method == "iq" else 32768 // block
+    physical = pages * (block // 64)
     for i in range(cfg.layers):
         if method == "iq":
             width = PageLayout(64, heads, value_group_size=cfg.group).page_bytes
@@ -396,10 +411,10 @@ def cache_report(cfg, method, *, iq_pages=513):
                          exact_bf16_reserved_bytes=68 * 4 * heads * 128)
         elif method.startswith("tq") and 2 <= i < cfg.layers - 2:
             width = turboquant.WIDTH[run_32k.DTYPES[method]]
-            layer = dict(backend="TURBOQUANT", dtype="torch.uint8", shape=[512, heads, 64, width],
+            layer = dict(backend="TURBOQUANT", dtype="torch.uint8", shape=[physical, heads, 64, width],
                          strides=[64 * heads * width, width, heads * width, 1])
         else:
-            layer = dict(backend="FLASH_ATTN", dtype="torch.bfloat16", shape=[512, 2, 64, heads, 128],
+            layer = dict(backend="FLASH_ATTN", dtype="torch.bfloat16", shape=[physical, 2, 64, heads, 128],
                          strides=[128 * heads * 128, 64 * heads * 128, heads * 128, 128, 1])
         page = layer["strides"][0] * (block // 64) * (2 if layer["dtype"] == "torch.bfloat16" else 1)
         layers.append(dict(layer, name=f"model.layers.{i}.attn", storage_offset_bytes=size, page_bytes=page))
@@ -425,7 +440,7 @@ def test_kv_geometry_matches_each_worker_and_rejects_wrong_layer(model, method):
     if method == "iq":
         # Page zero is unavailable even though a 512-page allocation appears to fit 32K tokens.
         with pytest.raises(ValueError, match="KV pool"):
-            benchmark_results.check_layout(cache_report(cfg, method, iq_pages=512), cfg, method, 32767)
+            benchmark_results.check_layout(cache_report(cfg, method, pages=512), cfg, method, 32767)
     layer = report["layers"][0]
     if method.startswith("tq"):
         layer["backend"] = "TURBOQUANT"
@@ -435,6 +450,68 @@ def test_kv_geometry_matches_each_worker_and_rejects_wrong_layer(model, method):
         layer["storage_offset_bytes"] = report["layers"][1]["storage_offset_bytes"]
     with pytest.raises(ValueError, match="KV"):
         benchmark_results.check_layout(report, cfg, method, 32767)
+
+
+@pytest.mark.parametrize("method,pages", [("iq", 513), ("tq3", 257)])
+def test_declared_pool_cannot_omit_recorded_padding(method, pages):
+    cfg = run_32k.MODELS["Qwen2.5-72B-Instruct"]
+    report = cache_report(cfg, method, pages=pages)
+    size = report["pool_reserved_bytes"]
+    assert size % 4096 == 2048
+    names = [layer["name"] for layer in report["layers"]]
+    report.update(pool_storages=[dict(layers=names, size_bytes=size + 2048)],
+                  pool_descriptors=[dict(layers=names, size_bytes=size)])
+    benchmark_results.check_layout(dict(report, pool_reserved_bytes=size + 2048), cfg, method, 32767)
+    with pytest.raises(ValueError, match="pool size"):
+        benchmark_results.check_layout(report, cfg, method, 32767)
+
+
+def split_layer_storages(report, *, align):
+    # Independent layers have identical local offsets even when their allocations differ.
+    stores, descriptors = [], []
+    for layer in report["layers"]:
+        layer["storage_offset_bytes"] = 0
+        size = report["pool_pages"] * layer["page_bytes"]
+        stores.append(dict(layers=[layer["name"]], size_bytes=(size + 4095) // 4096 * 4096 if align else size))
+        descriptors.append(dict(layers=[layer["name"]], size_bytes=size, offset_bytes=0,
+                                layer_stride_bytes=size, block_stride_bytes=layer["page_bytes"]))
+    report.update(pool_storages=stores, pool_descriptors=descriptors,
+                  pool_reserved_bytes=sum(store["size_bytes"] for store in stores))
+
+
+@pytest.mark.parametrize("method", run_32k.METHODS)
+def test_four_way_accepts_independent_layer_storages(method):
+    cfg = run_32k.MODELS["Qwen2.5-7B-Instruct"]
+    report = cache_report(cfg, method)
+    expected = benchmark_results.check_layout(report, cfg, method, 32767)
+    split_layer_storages(report, align=False)
+    assert benchmark_results.check_layout(report, cfg, method, 32767) == expected
+
+
+@pytest.mark.parametrize("fault", ["alias", "owner", "stride", "extent", "padding"])
+def test_validate_each_aligned_layer_even_when_storage_total_matches(fault):
+    cfg = run_32k.MODELS["Qwen2.5-7B-Instruct"]
+    report = cache_report(cfg, "iq")
+    split_layer_storages(report, align=True)
+    benchmark_results.check_layout(report, cfg, "iq", 32767)
+    first, last = report["pool_storages"][0], report["pool_storages"][-1]
+    descriptor = report["pool_descriptors"][-1]
+    if fault == "alias":
+        first["layers"].extend(last["layers"])
+        first["size_bytes"] += last["size_bytes"]
+        report["pool_storages"].pop()
+    elif fault == "owner":
+        last["layers"] = first["layers"]
+    elif fault == "stride":
+        descriptor["block_stride_bytes"] -= 1
+    elif fault == "extent":
+        descriptor["size_bytes"] -= 1
+    else:
+        # Both views still fit, but neither allocation has its actual aligned size.
+        first["size_bytes"] += 1
+        last["size_bytes"] -= 1
+    with pytest.raises((ValueError, RuntimeError), match="KV|storage"):
+        benchmark_results.check_layout(report, cfg, "iq", 32767)
 
 
 @pytest.mark.parametrize("method", run_32k.DTYPES)

@@ -1,5 +1,6 @@
 """Require agreement between layer dispatch, workspace usage and requested mode."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -86,11 +87,14 @@ def test_fused_workspace_can_be_empty_before_decode_only(validation):
             val.validate_worker_mode(dict(data, decode_workspace_bytes=invalid), "fused")
 
 
-def native_report(caches, descs=None):
+def cache_report(caches, descs=None, *, packed_layout=None):
     attention = sys.modules["vllm.model_executor.layers.attention"].Attention
-    context = {f"layer{i}": attention(impl=SimpleNamespace(), kv_cache=cache,
-                                     get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASH_ATTN"))
-               for i, cache in enumerate(caches)}
+    backend = "CUSTOM" if packed_layout else "FLASH_ATTN"
+    context = {}
+    for i, cache in enumerate(caches):
+        state = PagedAttention(packed_layout, 128 ** -0.5, mode="reference") if packed_layout else None
+        context[f"layer{i}"] = attention(impl=SimpleNamespace(state=state), kv_cache=cache,
+                                         get_attn_backend=lambda: SimpleNamespace(get_name=lambda: backend))
     cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=list(context))],
                                    num_blocks=3, kv_cache_tensors=descs or [])
     worker = MemoryReporter()
@@ -98,6 +102,42 @@ def native_report(caches, descs=None):
     worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context),
                                          cache_config=SimpleNamespace(block_size=64), use_v2_model_runner=True)
     return dict(worker.inquant_v2_report(), worker="vllm_hcu.test")
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["bf16", "packed"])
+@pytest.mark.parametrize("layout", ["overlap", "interleaved", "adjacent", "gap"])
+def test_distinct_storage_slices_use_actual_page_ranges(validation, packed, layout):
+    val, _ = validation
+    codec = PageLayout(64, 1) if packed else None
+    proto = (torch.empty(3, 1, 1, codec.page_bytes, dtype=torch.uint8) if packed
+             else torch.empty(3, 2, 64, 1, 128, dtype=torch.bfloat16))
+    page = proto[0].nbytes
+    # Both slices have local storage_offset 0. With alternating pages their
+    # address ranges intersect, but no element is shared.
+    step = 2 if layout == "interleaved" else 1
+    span = (2 * step + 1) * page
+    shift = {"overlap": page, "interleaved": page, "adjacent": span, "gap": span + 2048}[layout]
+    storage = torch.zeros(span + shift, dtype=torch.uint8).untyped_storage()
+    strides = (step * proto.stride(0), *proto.stride()[1:])
+    caches = [torch.empty(0, dtype=proto.dtype).set_(storage[i:i + span], 0, proto.shape, strides)
+              for i in (0, shift)]
+    left, right = caches
+    assert right.data_ptr() - left.data_ptr() == shift
+    right.fill_(11)
+    if layout == "overlap":
+        assert left[1].flatten()[0].item() == 11
+        with pytest.raises(RuntimeError, match="overlap"):
+            cache_report(caches, packed_layout=codec)
+        return
+    assert not torch.count_nonzero(left)
+    result = cache_report(caches, packed_layout=codec)
+    val.check_pool(result, None)
+    assert result["pool_reserved_bytes"] == 2 * proto.nbytes
+    assert len(result["pool_storages"]) == (1 if step == 2 else 2)
+    assert result["layers"][1].get("storage_base_bytes", 0) == (page if step == 2 else 0)
+    payload = json.dumps(result)
+    for cache in caches:
+        assert str(cache.data_ptr()) not in payload and hex(cache.data_ptr()) not in payload
 
 
 @pytest.mark.parametrize("fault", ["layer", "page", "inner"])
@@ -116,7 +156,7 @@ def test_native_views_must_not_alias_before_warmup(validation, fault):
     second.fill_(11)
     assert first.flatten()[0].item() == 11
     with pytest.raises(RuntimeError, match="overlap"):
-        native_report([left, right])
+        cache_report([left, right])
 
 
 @pytest.mark.parametrize("layout", ["independent", "interleaved", "padded", "contiguous"])
@@ -135,7 +175,7 @@ def test_native_storage_is_scoped_to_the_allocation(validation, layout):
     if layout == "padded":
         descs.append(SimpleNamespace(layers=["layer0", "layer1"], size=caches.untyped_storage().nbytes(),
                                      layer_stride=caches.stride(0) * 2, block_stride=caches.stride(1) * 2, offset=0))
-    result = native_report(caches, descs)
+    result = cache_report(caches, descs)
     val.check_pool(result, None)
     stores = result["pool_storages"]
     assert len(stores) == (2 if layout == "independent" else 1)
@@ -157,7 +197,7 @@ def test_recheck_bf16_views_from_legacy_descriptor(validation, defect):
     pool = torch.empty((2, 3, 2, 64, 1, 128), dtype=torch.bfloat16)
     desc = SimpleNamespace(layers=["layer0", "layer1"], size=pool.nbytes, layer_stride=pool.stride(0) * 2,
                            block_stride=pool.stride(1) * 2, offset=0)
-    cache = native_report(pool, [desc])
+    cache = cache_report(pool, [desc])
     del cache["pool_storages"]
     row = dict(trial="check", prompt_tokens=127, output_tokens=2, memory=val.effective_bytes(cache, "bf16", 128))
     data = dict(config=dict(mode="bf16", block_size=64), cache=cache, requests=[row],

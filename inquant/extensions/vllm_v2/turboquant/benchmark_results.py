@@ -105,12 +105,16 @@ def check_layout(report, cfg, method, tokens):
         if (layer["backend"] != backend or layer["dtype"] != dtype or layer["shape"] != shape
                 or layer["strides"] != strides or layer["page_bytes"] != page_bytes):
             raise ValueError(f"Unexpected {method} KV layout at layer {index}")
-        offset = layer["storage_offset_bytes"]
-        ranges.append((offset, offset + pages * page_bytes))
-    ranges.sort()
-    if (ranges[0][0] < 0 or ranges[-1][1] > report["pool_reserved_bytes"]
-            or any(x[1] > y[0] for x, y in zip(ranges, ranges[1:]))):
-        raise ValueError("Overlapping KV layers or invalid pool extent")
+        # Older 32K records use a single address space. With explicit storage
+        # assignments, check_pool already checked each allocation separately.
+        if "pool_storages" not in report:
+            offset = layer["storage_offset_bytes"]
+            ranges.append((offset, offset + pages * page_bytes))
+    if ranges:
+        ranges.sort()
+        if (ranges[0][0] < 0 or ranges[-1][1] > report["pool_reserved_bytes"]
+                or any(x[1] > y[0] for x, y in zip(ranges, ranges[1:]))):
+            raise ValueError("Overlapping KV layers or invalid pool extent")
 
     sealed, tail = divmod(tokens, 64)
     if tq:

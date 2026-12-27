@@ -173,7 +173,7 @@ def test_ordinary_comparison_rejects_mixed_32k_programs(other):
 
 
 def test_kv_pool_accepts_only_the_page_extent_or_aligned_storage():
-    from compare_validation import check_pool
+    from run_validation import check_pool
 
     cache = packed_cache("reference")
     size = cache["pool_reserved_bytes"]

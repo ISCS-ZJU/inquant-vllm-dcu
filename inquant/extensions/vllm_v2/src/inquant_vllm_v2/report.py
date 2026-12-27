@@ -1,6 +1,7 @@
 """Read actual vLLM cache allocations from the HCU worker."""
 from collections import defaultdict
 from itertools import pairwise, product
+from math import prod
 
 
 def validate_packed_storage(storage_bytes, num_blocks, views):
@@ -16,11 +17,15 @@ def validate_storage(storage_bytes, views):
     intervals = []
     for row, itemsize in views:
         name, offset = row["name"], row["storage_offset_bytes"]
+        base = row.get("storage_base_bytes", 0)
+        if type(base) is not int or base < 0:
+            raise RuntimeError(f"Invalid KV storage base for {name}")
         dims, strides = row["shape"], row["strides"]
         if (type(offset) is not int or offset < 0 or offset % itemsize or not dims or len(dims) != len(strides)
                 or any(type(n) is not int or n < 1 for n in dims)
                 or any(type(s) is not int or s < 0 for s in strides)):
             raise RuntimeError(f"Invalid KV view for {name}")
+        offset += base
         # Collapse contiguous axes in physical order. Keep gaps between interleaved
         # pages out of the intervals, including when the tensor is a permuted view.
         width = itemsize
@@ -47,12 +52,38 @@ def validate_storage(storage_bytes, views):
             raise RuntimeError(f"KV view {first[2]} overlaps {second[2]} at byte offset {second[0]}")
 
 
-def validate_native_storage(report):
-    """Recheck BF16 byte ranges from the recorded allocations and cache descriptors."""
+def checked_allocations(views):
+    """Merge overlapping storage slices on each device, then check the actual view bytes."""
+    allocations = []
+    for device_views in views.values():
+        # A storage can be a slice into another allocation. Its data_ptr() identifies
+        # the beginning of the slice, not necessarily the base of the allocation.
+        regions = []
+        for start, size, group, row, width in sorted(device_views, key=lambda v: v[0]):
+            if not regions or start >= regions[-1]["end"]:
+                regions.append(dict(start=start, end=start + size, groups=defaultdict(list), layers=[]))
+            region = regions[-1]
+            region["end"] = max(region["end"], start + size)
+            if start != region["start"]:
+                row["storage_base_bytes"] = start - region["start"]
+            region["layers"].append(row["name"])
+            region["groups"][group].append((row, width))
+        for region in regions:
+            size = region["end"] - region["start"]
+            # Separate cache groups may reuse storage. A gap between strided
+            # pages is available to another view even inside the same group.
+            for group_views in region["groups"].values():
+                validate_storage(size, group_views)
+            allocations.append(dict(size_bytes=size, layers=region["layers"]))
+    return allocations
+
+
+def validate_pool_storage(report):
+    """Recheck recorded allocation ownership, byte ranges and descriptor geometry."""
     layers = {layer["name"]: layer for layer in report["layers"]}
     if len(layers) != len(report["layers"]):
-        raise ValueError("Duplicate BF16 cache layer")
-    descriptors = report["pool_descriptors"]
+        raise ValueError("Duplicate KV cache layer")
+    descriptors = report.get("pool_descriptors", [])
     pool = report["pool_reserved_bytes"]
     if "pool_storages" in report:
         allocations = report["pool_storages"]
@@ -62,22 +93,31 @@ def validate_native_storage(report):
             raise ValueError("Missing physical KV storage assignments")
         allocations = [dict(layers=descriptors[0]["layers"], size_bytes=pool)]
 
-    remaining = set(layers)
     total = 0
     owners = {}
     for allocation in allocations:
         size, names = allocation["size_bytes"], allocation["layers"]
-        if type(size) is not int or size < 1 or not names:
-            raise ValueError("Invalid BF16 storage allocation")
+        if type(size) is not int or size < 1 or not isinstance(names, list) or not names:
+            raise ValueError("Invalid KV storage allocation")
         total += size
         for name in names:
-            if name not in remaining:
-                raise ValueError("Duplicate or unknown BF16 storage assignment")
-            remaining.remove(name)
+            if name not in layers or name in owners:
+                raise ValueError("Duplicate or unknown KV storage assignment")
             owners[name] = allocation
-        validate_storage(size, ((layers[name], 2) for name in names))
-    if remaining or total != pool:
-        raise ValueError("Incomplete BF16 storage coverage or incorrect pool size")
+    if len(owners) != len(layers) or total != pool:
+        raise ValueError("Incomplete KV storage coverage or incorrect pool size")
+
+    for allocation in allocations:
+        views = []
+        for name in allocation["layers"]:
+            row = layers[name]
+            width = {"torch.bfloat16": 2, "torch.uint8": 1}.get(row["dtype"])
+            if width is None or prod(row["shape"]) * width != row["page_bytes"] * report["pool_pages"]:
+                raise ValueError(f"Invalid KV allocation geometry for {name}")
+            if row["backend"] == "FLASH_ATTN" and (len(row["shape"]) != 5 or row["shape"][1] != 2):
+                raise ValueError(f"Invalid BF16 K/V axis for {name}")
+            views.append((row, width))
+        validate_storage(allocation["size_bytes"], views)
 
     if not descriptors:
         return
@@ -85,39 +125,55 @@ def validate_native_storage(report):
     for desc in descriptors:
         names = desc["layers"]
         if not names or any(name not in remaining for name in names) or len(names) != len(set(names)):
-            raise ValueError("Invalid BF16 descriptor layer coverage")
+            raise ValueError("Invalid KV descriptor layer coverage")
         remaining.difference_update(names)
         owner = owners[names[0]]
-        if (not 0 < desc["size_bytes"] <= owner["size_bytes"]
+        size = desc["size_bytes"]
+        if (type(size) is not int or not 0 < size <= owner["size_bytes"]
                 or any(owners[name] is not owner for name in names)):
-            raise ValueError("BF16 descriptor differs from backing storage")
+            raise ValueError("KV descriptor differs from backing storage")
         offset, stride = desc.get("offset_bytes"), desc.get("layer_stride_bytes")
         block = desc.get("block_stride_bytes")
         for index, name in enumerate(names):
             row = layers[name]
+            width = 2 if row["dtype"] == "torch.bfloat16" else 1
+            # A descriptor's offsets are local to its storage slice.
+            last = sum((n - 1) * s for n, s in zip(row["shape"], row["strides"]))
+            if (row["storage_offset_bytes"] + width * (last + 1) > size
+                    or row.get("storage_base_bytes", 0) + size > owner["size_bytes"]):
+                raise ValueError(f"Incorrect KV descriptor size for {name}")
             if (offset is not None and (index == 0 or stride is not None)
                     and row["storage_offset_bytes"] != offset + index * (stride or 0)):
-                raise ValueError(f"Incorrect BF16 layer offset for {name}")
-            if block is not None and row["backend"] == "FLASH_ATTN":
-                physical = row["shape"][0]
-                pages = report["pool_pages"]
-                if physical % pages or block != 2 * row["strides"][0] * (physical // pages):
-                    raise ValueError(f"Incorrect BF16 page stride for {name}")
+                raise ValueError(f"Incorrect KV layer offset for {name}")
+            if block is not None and row["backend"] in ("FLASH_ATTN", "CUSTOM", "TURBOQUANT"):
+                physical, pages = row["shape"][0], report["pool_pages"]
+                if physical % pages or block != width * row["strides"][0] * (physical // pages):
+                    raise ValueError(f"Incorrect KV page stride for {name}")
     if remaining:
-        raise ValueError("Incomplete BF16 descriptor coverage")
+        raise ValueError("Incomplete KV descriptor coverage")
 
 
 class MemoryReporter:
     def inquant_v2_request_stats(self):
-        # 短测逐请求核对已消费的 token 和封页数，此处只查一个同构压缩层。
+        # 每题结束时就核对所有压缩层，下一题的预填充会覆盖当前请求状态。
         context = self.vllm_config.compilation_config.static_forward_context
+        stats = None
+        missing = None
         for group in self.model_runner.kv_cache_config.kv_cache_groups:
             for name in group.layer_names:
                 state = getattr(context[name].impl, "state", None)
-                if hasattr(state, "sealed_pages"):
-                    return {"active_tokens": state.tokens, "sealed_pages": state.sealed_pages,
-                            "prefill_calls": state.prefill_calls, "decode_calls": state.decode_calls}
-        return None
+                if not hasattr(state, "sealed_pages"):
+                    missing = name
+                    continue
+                current = {"active_tokens": state.tokens, "sealed_pages": state.sealed_pages,
+                           "prefill_calls": state.prefill_calls, "decode_calls": state.decode_calls}
+                if stats is None:
+                    stats = current
+                elif stats != current:
+                    raise RuntimeError(f"Inconsistent quality request state at {name}")
+        if stats is not None and missing is not None:
+            raise RuntimeError(f"Missing compressed quality request state at {missing}")
+        return stats
 
     def inquant_v2_memory_snapshot(self, reset_peak=False):
         import torch
@@ -145,21 +201,15 @@ class MemoryReporter:
         config = runner.kv_cache_config
         layers = []
         workspaces = {}
-        storages = {}
-        storage_layers = defaultdict(list)
+        views = defaultdict(list)
         context = self.vllm_config.compilation_config.static_forward_context
-        for group in config.kv_cache_groups:
-            # vLLM 允许不同缓存组复用同一底层缓冲区。字节范围检查在组内进行。
-            views = defaultdict(list)
+        for group_id, group in enumerate(config.kv_cache_groups):
             for name in group.layer_names:
                 layer = context[name]
                 if not isinstance(layer, Attention):
                     raise ValueError(f"Unexpected cache layer {name}")
                 cache = layer.kv_cache
                 storage = cache.untyped_storage()
-                pointer = storage.data_ptr()
-                storages[pointer] = storage.nbytes()
-                storage_layers[pointer].append(name)
                 row = {
                     "name": name,
                     "backend": layer.get_attn_backend().get_name(),
@@ -201,9 +251,14 @@ class MemoryReporter:
                     if state.workspace is not None:
                         workspaces[id(state.workspace)] = state.workspace.nbytes
                 layers.append(row)
-                views[pointer].append((row, cache.element_size()))
-            for pointer, allocations in views.items():
-                validate_storage(storages[pointer], allocations)
+                views[cache.device].append((storage.data_ptr(), storage.nbytes(), group_id,
+                                            row, cache.element_size()))
+        allocations = checked_allocations(views)
+        # Keep reports stable regardless of allocator address order.
+        order = {row["name"]: i for i, row in enumerate(layers)}
+        for allocation in allocations:
+            allocation["layers"].sort(key=order.__getitem__)
+        allocations.sort(key=lambda entry: order[entry["layers"][0]])
         return {
             "runner": f"{type(runner).__module__}.{type(runner).__name__}",
             "model_runner_v2": self.vllm_config.use_v2_model_runner,
@@ -213,10 +268,8 @@ class MemoryReporter:
             "device_memory_peak_allocated_bytes": max(
                 getattr(self, "_inquant_lifetime_peak", 0), torch.cuda.max_memory_allocated()),
             "pool_pages": config.num_blocks,
-            "pool_reserved_bytes": sum(storages.values()),
-            # Preserve storage identity for offline checks without exposing device addresses.
-            "pool_storages": [{"size_bytes": size, "layers": storage_layers[pointer]}
-                              for pointer, size in storages.items()],
+            "pool_reserved_bytes": sum(allocation["size_bytes"] for allocation in allocations),
+            "pool_storages": allocations,
             "pool_descriptors": [
                 {"layers": list(getattr(desc, "layers", None) or getattr(desc, "shared_by", ())),
                  "size_bytes": desc.size, "layer_stride_bytes": getattr(desc, "layer_stride", None),

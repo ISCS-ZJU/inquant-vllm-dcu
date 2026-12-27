@@ -319,26 +319,37 @@ def check_pool(report, budget):
     pages, pool = report["pool_pages"], report["pool_reserved_bytes"]
     if type(pages) is not int or pages < 1 or type(pool) is not int:
         raise ValueError("Invalid KV pool dimensions")
-    size = pages * sum(layer["page_bytes"] for layer in report["layers"])
+    if "pool_storages" in report:
+        from inquant_vllm_v2.report import validate_pool_storage
+
+        validate_pool_storage(report)
     if budget is not None and pool > budget:
         raise ValueError("KV pool exceeds its budget")
-    if pool in (size, (size + 4095) // 4096 * 4096):
+    if "pool_storages" not in report:
+        # Older reports only record the combined extent.
+        size = pages * sum(layer["page_bytes"] for layer in report["layers"])
+        if pool not in (size, (size + 4095) // 4096 * 4096):
+            raise ValueError("KV pool size differs from the allocated pages")
         return
-    # A native layer can occupy a padded slot. Accept that footprint only if
-    # the actual layer offsets and the physical allocation both corroborate it.
-    descriptors = report.get("pool_descriptors", [])
-    stores = report.get("pool_storages", [])
-    layers = report["layers"]
-    if len(descriptors) == len(stores) == 1 and len(layers) > 1:
-        desc = descriptors[0]
+
+    layers = {row["name"]: row for row in report["layers"]}
+    descriptors = {frozenset(d["layers"]): d for d in report.get("pool_descriptors", [])}
+    for store in report["pool_storages"]:
+        rows = [layers[name] for name in store["layers"]]
+        size = pages * sum(row["page_bytes"] for row in rows)
+        if store["size_bytes"] in (size, (size + 4095) // 4096 * 4096):
+            continue
+        # A native allocation can contain padded layer slots. Require both the
+        # descriptor and the actual view offsets to corroborate that footprint.
+        desc = descriptors.get(frozenset(store["layers"]), {})
         stride = desc.get("layer_stride_bytes")
-        offsets = sorted(row["storage_offset_bytes"] for row in layers)
-        if (all(row["dtype"] == "torch.bfloat16" for row in layers)
+        offsets = sorted(row["storage_offset_bytes"] + row.get("storage_base_bytes", 0) for row in rows)
+        if (len(rows) > 1 and all(row["dtype"] == "torch.bfloat16" for row in rows)
                 and type(stride) is int and stride > 0 and stride % 4096 == 0
-                and pool == stride * len(layers) == desc["size_bytes"] == stores[0]["size_bytes"]
-                and offsets == [i * stride for i in range(len(layers))] and pool > size):
-            return
-    raise ValueError("KV pool size differs from the allocated pages")
+                and store["size_bytes"] == stride * len(rows) == desc["size_bytes"]
+                and offsets == [i * stride for i in range(len(rows))]):
+            continue
+        raise ValueError("KV pool storage size differs from the allocated pages")
 
 
 def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_legacy=False):
@@ -358,10 +369,11 @@ def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_le
         if (len(report["layers"]) != layers
                 or any(row["page_bytes"] != page_bytes for row in report["layers"])):
             raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
-        if args.mode == "bf16":
-            from inquant_vllm_v2.report import validate_native_storage
+        check_pool(report, getattr(args, "kv_cache_memory_bytes", None))
+        if args.mode == "bf16" and "pool_storages" not in report:
+            from inquant_vllm_v2.report import validate_pool_storage
 
-            validate_native_storage(report)
+            validate_pool_storage(report)
 
 
 def start_counters(reports, mode):

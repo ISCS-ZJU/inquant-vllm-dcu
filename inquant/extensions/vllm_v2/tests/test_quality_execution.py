@@ -1,6 +1,7 @@
 """Exercise quality checkpoints with SQLite and synthetic HCU Worker reports."""
 import asyncio
 from contextlib import closing
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -61,14 +62,17 @@ def prediction(sample, slot, mode, tp=1):
     return row
 
 
-def cache(mode, requests, sealed, decode):
+def cache(mode, lengths, decode):
     layer = dict(name="layer0", page_bytes=32768, backend="FLASH_ATTN", dtype="torch.bfloat16")
     if mode == "bf16":
         layer.update(shape=[10, 2, 64, 1, 128], strides=[16384, 8192, 128, 128, 1], storage_offset_bytes=0)
     else:
+        sealed = sum(n // 64 for n in lengths)
+        active = lengths[-1] if lengths else 0
         layer.update(page_bytes=7488, backend="CUSTOM", decode_mode=mode, dtype="torch.uint8", shape=[10, 1, 1, 7488],
                      tile=32, donor_backend="triton", direct_write=False,
-                     prefill_calls=requests, decode_calls=decode, donor_policy="min_error", borrow_pairs="adaptive",
+                     active_tokens=active, sealed_pages=active // 64, peak_tokens=max(lengths, default=0),
+                     prefill_calls=len(lengths), decode_calls=decode, donor_policy="min_error", borrow_pairs="adaptive",
                      value_backend="triton", adaptive_k_writer="triton", seal_batch_pages=128)
         if sealed:
             layer.update(adaptive_k={"pages_by_eight_heads": [sealed, 0], "page_heads": sealed,
@@ -80,28 +84,57 @@ def cache(mode, requests, sealed, decode):
                 decode_workspace_bytes=512 if decode and mode == "fused" else 0, layers=[layer])
 
 
+def corrupt_cache(report, defect):
+    layer = report["layers"][-1]
+    if defect == "stale":
+        layer.update(active_tokens=66, sealed_pages=1)
+    elif defect == "active":
+        layer["active_tokens"] -= 1
+    elif defect == "sealed":
+        layer["sealed_pages"] += 1
+    elif defect == "peak":
+        layer["peak_tokens"] = 65
+    elif defect == "capacity":
+        # The last request fits one usable page, the longest one needs two.
+        report["pool_pages"] = 2
+        for view in report["layers"]:
+            view["shape"][0] = 2
+        report["pool_reserved_bytes"] = 2 * sum(view["page_bytes"] for view in report["layers"])
+        report["pool_descriptors"][0]["size_bytes"] = report["pool_reserved_bytes"]
+    elif defect == "shape":
+        layer["shape"][0] -= 1
+
+
 @pytest.fixture
 def checkpoint(monkeypatch, tmp_path):
     import run_quality as rq
 
-    data = cases(65, 65, 65)
-    args = SimpleNamespace(model="fixture", mode="fused", tensor_parallel_size=1, start=0, stop=3)
+    data = cases(65, 65, 4)
+    args = SimpleNamespace(model="fixture", mode="fused", tensor_parallel_size=1, start=0, stop=3,
+                           kv_cache_memory_bytes=2**20)
     rq.quality_settings(args)
     log = SimpleNamespace(generated=[], workers=0, fail=None)
 
     class Engine:
         def __init__(self):
             log.workers += 1
-            self.calls = 0
+            self.lengths = []
 
         async def collective_rpc(self, name):
             if name == "inquant_v2_request_stats":
                 return [{}]
             assert name == "inquant_v2_report"
-            if self.calls and log.fail == "crash":
+            if self.lengths and log.fail == "crash":
                 raise RuntimeError("interrupted after the last insertion")
-            report = cache("fused", self.calls, self.calls, self.calls)
-            if self.calls and log.fail == "workspace":
+            report = cache("fused", self.lengths, len(self.lengths))
+            second = deepcopy(report["layers"][0])
+            second["name"] = "layer1"
+            report["layers"].append(second)
+            report["pool_reserved_bytes"] *= 2
+            report["pool_descriptors"][0].update(layers=["layer0", "layer1"], size_bytes=report["pool_reserved_bytes"])
+            if self.lengths or log.fail == "capacity":
+                corrupt_cache(report, log.fail)
+            if self.lengths and log.fail == "workspace":
                 report["decode_workspace_bytes"] = 0
             return [report]
 
@@ -112,7 +145,7 @@ def checkpoint(monkeypatch, tmp_path):
         log.generated.append(slot)
         if slot == log.fail:
             raise RuntimeError("interrupted during generation")
-        engine.calls += 1
+        engine.lengths.append(len(case["input_ids"]) + 1)
         row = prediction(case, slot, args.mode)
         if log.fail == "text":
             row["prediction"] = "4"
@@ -120,7 +153,7 @@ def checkpoint(monkeypatch, tmp_path):
 
     monkeypatch.setattr(rq, "create_engine", lambda *a, **kw: Engine())
     monkeypatch.setattr(rq, "generate", generate)
-    monkeypatch.setattr(rq, "tensor_parallel_shape", lambda *a: (1, 128, 1))
+    monkeypatch.setattr(rq, "tensor_parallel_shape", lambda *a: (1, 128, 2))
 
     def run(failure=None):
         log.fail = failure
@@ -140,6 +173,47 @@ def test_failed_final_check_cannot_certify_old_responses(checkpoint, failure):
     assert db.execute("SELECT value FROM metadata WHERE key = 'verified_receipt'").fetchone() is None
     run()
     assert log.generated == [0, 1, 2, 0, 1, 2]
+
+
+@pytest.mark.parametrize("field", ["tokens", "sealed_pages", "prefill_calls", "decode_calls", "missing"])
+def test_each_request_checks_all_compressed_layers(field):
+    from inquant_vllm_v2.report import MemoryReporter
+
+    state = SimpleNamespace(tokens=66, sealed_pages=1, prefill_calls=1, decode_calls=1)
+    last = deepcopy(state)
+    context = {name: SimpleNamespace(impl=SimpleNamespace(state=s)) for name, s in (("a", state), ("b", last))}
+    worker = MemoryReporter()
+    groups = [SimpleNamespace(layer_names=[name]) for name in context]
+    worker.model_runner = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=groups))
+    worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
+    assert worker.inquant_v2_request_stats()["active_tokens"] == 66
+    if field == "missing":
+        del last.sealed_pages
+    else:
+        setattr(last, field, getattr(last, field) - 1)
+    with pytest.raises(RuntimeError, match="state at b"):
+        worker.inquant_v2_request_stats()
+
+
+@pytest.mark.parametrize("defect", ["stale", "active", "sealed", "peak", "capacity", "shape"])
+def test_bad_cache_state_cannot_be_saved_or_resumed(checkpoint, defect):
+    from run_quality import batch_digest
+
+    run, db, log, _ = checkpoint
+    with pytest.raises(ValueError, match="cache state|KV pages"):
+        run(defect)
+    assert db.execute("SELECT count(*) FROM records").fetchone() == (0,)
+    assert db.execute("SELECT value FROM metadata WHERE key='verified_receipt'").fetchone() is None
+    receipt = run()
+    batch, = receipt["execution_batches"]
+    corrupt_cache(batch["cache_by_rank"][0], defect)
+    rows = [json.loads(r[0]) for r in db.execute("SELECT row FROM records ORDER BY slot")]
+    batch["sha256"] = batch_digest({"mode": "fused"}, batch, rows)
+    with db:
+        db.execute("UPDATE metadata SET value=? WHERE key='verified_receipt'", (json.dumps(receipt),))
+    with pytest.raises(ValueError, match="cache state|KV pages"):
+        run()
+    assert log.workers == 2
 
 
 def test_inconsistent_generation_cannot_be_committed_or_resumed(checkpoint):
@@ -201,8 +275,8 @@ def arm(payload, mode, *, stop=1):
                   source_sha256="a" * 64, weights_manifest_sha256="b" * 64, versions={"vllm": "test"},
                   prepared_sha256=digest(payload), kv_cache_memory_bytes=2**20, slice=[0, stop])
     records = [prediction(case, i, mode, 2) for i, case in enumerate(data["samples"][:stop])]
-    sealed = sum((row["input_tokens"] + 1) // 64 for row in records)
-    workers = [cache(mode, stop, sealed, stop) for _ in range(2)]
+    lengths = [row["input_tokens"] + row["output_tokens"] - 1 for row in records]
+    workers = [cache(mode, lengths, stop) for _ in range(2)]
     ranks = [dict(rank=i, device_index=i, world_size=2, reduced=3, device="DCU", backend="nccl") for i in range(2)]
     batch = dict(id="test", slice=[0, stop], rank_shape=[1, 128, 1], ranks=ranks, cache_by_rank=workers,
                  start_counters=[] if mode == "bf16" else [{"layer0": [0, 0, 0]} for _ in ranks])
@@ -229,6 +303,20 @@ def test_quality_pair_reports_requests_without_compressed_history(length):
     assert report["execution_verified"] and report["complete_prepared_coverage"]
     assert report["diagnostic_partial"] and not report["whole_math_test_split"]
     assert report["cases_without_history_reads"] == int(length < 64)
+
+
+@pytest.mark.parametrize("defect", ["stale", "active", "sealed", "peak", "capacity", "shape"])
+def test_rehashed_quality_shard_must_fit_and_match_each_rank(defect):
+    from compare_quality import compare
+
+    payload = json.dumps(cases(65, 65, 4)).encode()
+    control, candidate = (arm(payload, mode, stop=3) for mode in ("bf16", "fused"))
+    # The previous batch can have a larger peak than this one.
+    candidate["cache_by_rank"][1]["layers"][0]["peak_tokens"] = 128
+    assert compare(payload, [exported(control)], [exported(candidate)], False, 0)["execution_verified"]
+    corrupt_cache(candidate["cache_by_rank"][1], defect)
+    with pytest.raises(ValueError, match="cache state|KV pages"):
+        compare(payload, [exported(control)], [exported(candidate)], False, 0)
 
 
 @pytest.mark.parametrize("mode", ["bf16", "fused"])
@@ -397,7 +485,7 @@ def test_prefill_only_completion_needs_no_decode_workspace(length):
     candidate["records"][0].update(output_token_ids=[151645], prediction="", output_tokens=1, compressed_read_steps=0)
     for worker in candidate["cache_by_rank"]:
         worker["decode_workspace_bytes"] = 0
-        worker["layers"][0]["decode_calls"] = 0
+        worker["layers"][0].update(decode_calls=0, active_tokens=length, peak_tokens=length)
     report = compare(payload, [exported(arm(payload, "bf16"))], [exported(candidate)], False, 0)
     assert report["cases_without_history_reads"] == 1
 

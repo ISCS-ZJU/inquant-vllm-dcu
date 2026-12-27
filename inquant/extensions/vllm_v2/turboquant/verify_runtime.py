@@ -13,6 +13,15 @@ EXTENSION = HERE.parent
 BENCHMARK_SCRIPTS = {
     "arm.py", "benchmark_results.py", "benchmark_worker.py", "run_32k.py", "turboquant.py", "verify_runtime.py",
 }
+BENCHMARK_MODULES = {
+    "inquant/__init__.py", "inquant/codec.py", "inquant/value_codec.py",
+    "inquant/triton_attention.py", "inquant/triton_selection.py",
+    "inquant/paged_kv/__init__.py", "inquant/paged_kv/_fused_key_codec.py",
+    "inquant/paged_kv/_k_reconstruction.py", "inquant/paged_kv/kernels.py",
+    "inquant/paged_kv/layout.py", "inquant/paged_kv/packing.py",
+    "inquant_vllm_v2/__init__.py", "inquant_vllm_v2/backend.py",
+    "inquant_vllm_v2/paged_attention.py", "inquant_vllm_v2/report.py",
+}
 SOURCES = {
     "inquant": EXTENSION.parents[1] / "src" / "inquant",
     "inquant_vllm_v2": EXTENSION / "src" / "inquant_vllm_v2",
@@ -42,6 +51,9 @@ def benchmark_identity(config):
 
 
 def verify_benchmark(config):
+    modules = config.get("modules_sha256")
+    if not isinstance(modules, dict) or modules.keys() != BENCHMARK_MODULES:
+        raise ValueError("Expected the complete 32K benchmark module manifest in runtime.json")
     manifest = config.get("benchmark_scripts_sha256")
     if not isinstance(manifest, dict) or manifest.keys() != BENCHMARK_SCRIPTS:
         raise ValueError("Expected the complete 32K benchmark script manifest in runtime.json")
