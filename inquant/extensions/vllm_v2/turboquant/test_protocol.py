@@ -228,15 +228,22 @@ def test_qwen3_template_and_prompt_must_match_frozen_inputs(tmp_path):
     ("digest", "missing_or_mismatched_result"), ("missing", "missing_or_mismatched_result"),
     ("protocol", "passkey protocol"), ("build", "benchmark build"), ("tokenizer", "tokenizer"),
     ("digit", "Decoded answer"), ("unknown", "Unmapped token"), ("prompt", "prompt differs"),
-    ("rate", "output rate"),
+    ("rate", "output rate"), ("timing", "32K timing scope"), ("round", "Unexpected round"),
+    ("policy", "request configuration"), ("kv", "per-rank KV"), ("peak", "peak or increment"),
 ])
 def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, defect, reason):
     """Simulate one successful child. Even matching JSON/log hashes cannot prove correctness."""
     from contextlib import nullcontext
     import compare_validation
+    import turboquant
 
     model = "Qwen2.5-7B-Instruct"
     cfg = run_32k.MODELS[model]
+    (tmp_path / "config.json").write_text("{}", encoding="utf8")
+    cache = cache_report(cfg, "bf16")
+    cache.update(device_memory_peak_allocated_bytes=4 * 2**30)
+    before = dict(allocated_bytes=2**31, reserved_bytes=2**31, peak_allocated_bytes=2**31, peak_reserved_bytes=2**31)
+    after = dict(before, peak_allocated_bytes=3 * 2**30, peak_reserved_bytes=4 * 2**30)
     output = tmp_path / "round"
     spec = run_32k.plan(model, ["h1"], tmp_path, output)
     keys = run_32k.KEYS["h"]
@@ -246,7 +253,7 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
     verifier.identity = dict(transformers="test", tokenizers="test", files={}, chat_template_sha256=None)
     verifier.tokenizer = SimpleNamespace(decode=lambda ids, **kw: "".join(str(i) for i in ids if i != 10))
     verifier.prompt_hash = lambda length, key: "d" * 64
-    monkeypatch.setitem(sys.modules, "turboquant", SimpleNamespace(overlay=lambda: nullcontext(tmp_path)))
+    monkeypatch.setattr(turboquant, "overlay", lambda: nullcontext(tmp_path))
     monkeypatch.setattr(compare_validation, "PasskeyVerifier", lambda path: verifier)
     monkeypatch.setattr(verify_runtime, "verify_prompts", lambda *args: None)
     monkeypatch.setattr(run_validation, "benchmark_identity", lambda *args: "a" * 64)
@@ -261,24 +268,20 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
                     stream_updates=[dict(token_count=1, elapsed_s=i) for i in range(1, 129)],
                     ttft_s=1, mean_decode_s=1, e2e_s=128, output_tokens_per_s=1)
         if not warmup:
-            item.update(allocator_memory={"after": {"peak_allocated_bytes": 1024}},
-                        memory={"effective_kv_bytes": 512})
+            item.update(allocator_memory=run_validation.allocator_peak(before, after.copy()),
+                        memory=run_validation.effective_bytes(cache, "bf16", 32767))
         return item
 
     def child(command, **kwargs):
         if "stdout" not in kwargs:
             return
         assert command[6] == "bf16"
-        config = dict(mode="bf16", tensor_parallel_size=1, platform="dcu", prompt_lengths=[32640],
-                      repetitions=5, warmups_per_length=2, decode_tokens=128, keys=keys, block_size=64,
-                      measure_memory_peaks=True, profile_trace=None, kv_cache_memory_bytes=cfg.gib * 2**30)
-        cache = dict(decode_workspace_bytes=0, model_runner_v2=True, worker="vllm_hcu.test",
-                     pool_reserved_bytes=1024, layers=[dict(backend="FLASH_ATTN", dtype="torch.bfloat16")] * cfg.layers)
+        config = dict(vars(run_validation.arguments(command[7:])), audit_pages=False)
         data = dict(config=config, cache=cache, passkey_protocol=run_validation.PASSKEY_PROTOCOL,
                     passkey_stop_token_ids=[10], tokenizer_identity=dict(verifier.identity), build_sha256="a" * 64,
                     versions=run_32k.RUNTIME["environment"], max_model_len=32768, ignore_eos=True,
                     fixed_output_length=True, warmup_requests=[row(i, True) for i in range(2)],
-                    requests=[row(i) for i in range(5)])
+                    requests=[row(i) for i in range(5)], timing_scope=dict(benchmark_results.TIMING_SCOPE))
         last = data["requests"][-1]
         if defect == "digit":
             last["output_token_ids"][0] = last["answer_token_ids"][0] = 1
@@ -294,6 +297,18 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
             data["build_sha256"] = "b" * 64
         elif defect == "tokenizer":
             data["tokenizer_identity"]["transformers"] = "unexpected"
+        elif defect == "timing":
+            data["timing_scope"]["start"] = "first_delivered_token"
+        elif defect == "round":
+            config["output"] = output / "h2-bf16.json"
+        elif defect == "policy":
+            config["donor_policy"] = "neighbors"
+        elif defect == "kv":
+            for item in data["requests"]:
+                item["memory"]["effective_kv_bytes"] = item["memory"]["active_page_capacity_bytes"]
+        elif defect == "peak":
+            alloc = last["allocator_memory"]
+            alloc["after"]["peak_allocated_bytes"] = alloc["peak_extra_allocated_bytes"]
         digest = run_validation.write_result(output / "h1-bf16.json", data)
         log = kwargs["stdout"]
         log.write("INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\nINQUANT_SHUTDOWN_END\n")
@@ -302,5 +317,123 @@ def test_parent_rejects_inconsistent_arm_before_summary(tmp_path, monkeypatch, d
 
     monkeypatch.setattr(run_32k.subprocess, "run", child)
     with pytest.raises(RuntimeError, match=reason):
+        run_32k.execute(spec, tmp_path, output)
+    assert not (output / "summary.json").exists()
+
+
+def cache_report(cfg, method):
+    from inquant.paged_kv.layout import PageLayout
+    import turboquant
+
+    heads = cfg.kv_heads // cfg.tp
+    layers, size = [], 0
+    block = 128 if method.startswith("tq") else 64
+    for i in range(cfg.layers):
+        if method == "iq":
+            width = PageLayout(64, heads, value_group_size=cfg.group).page_bytes
+            payload = 64 * heads * 96
+            layer = dict(backend="CUSTOM", dtype="torch.uint8", active_tokens=32767, sealed_pages=511,
+                         shape=[512, 1, 1, width], strides=[width, width, width, 1],
+                         page_payload_bytes=payload, page_metadata_bytes=width - payload,
+                         exact_bf16_reserved_bytes=68 * 4 * heads * 128)
+        elif method.startswith("tq") and 2 <= i < cfg.layers - 2:
+            width = turboquant.WIDTH[run_32k.DTYPES[method]]
+            layer = dict(backend="TURBOQUANT", dtype="torch.uint8", shape=[512, heads, 64, width],
+                         strides=[64 * heads * width, width, heads * width, 1])
+        else:
+            layer = dict(backend="FLASH_ATTN", dtype="torch.bfloat16", shape=[512, 2, 64, heads, 128],
+                         strides=[128 * heads * 128, 64 * heads * 128, heads * 128, 128, 1])
+        page = layer["strides"][0] * (block // 64) * (2 if layer["dtype"] == "torch.bfloat16" else 1)
+        layers.append(dict(layer, name=f"model.layers.{i}.attn", storage_offset_bytes=size, page_bytes=page))
+        size += page * (32768 // block)
+    return dict(layers=layers, block_size=block, pool_pages=32768 // block, pool_reserved_bytes=size,
+                worker="vllm_hcu.test", model_runner_v2=True, decode_workspace_bytes=0)
+
+
+@pytest.mark.parametrize("model", run_32k.MODELS)
+@pytest.mark.parametrize("method", run_32k.METHODS)
+def test_kv_geometry_matches_each_worker_and_rejects_wrong_layer(model, method):
+    import turboquant
+
+    cfg = run_32k.MODELS[model]
+    report = cache_report(cfg, method)
+    compute = turboquant.effective_bytes if method.startswith("tq") else run_validation.effective_bytes
+    expected = compute(report, method, 32767)
+    assert benchmark_results.check_layout(report, cfg, method, 32767) == expected
+    assert expected["active_page_capacity_bytes"] != expected["effective_kv_bytes"]
+    layer = report["layers"][0]
+    if method.startswith("tq"):
+        layer["backend"] = "TURBOQUANT"
+    elif method == "iq":
+        layer["page_metadata_bytes"] += 1
+    else:
+        layer["storage_offset_bytes"] = report["layers"][1]["storage_offset_bytes"]
+    with pytest.raises(ValueError, match="KV"):
+        benchmark_results.check_layout(report, cfg, method, 32767)
+
+
+def test_log_must_confirm_one_warm_launch_per_rank(tmp_path):
+    log = tmp_path / "h1-iq.log"
+    launch = {"tile": 16, "restored": True}
+    reports = [{"launch_probe": {"warm_launch": launch}}] * 2
+    lines = [f"(Worker {rank}) WARM_LAUNCH {launch}\n" for rank in range(2)]
+    log.write_text("".join(lines), encoding="utf8")
+    benchmark_results.check_launch_log(log, reports, "iq")
+    for bad in (lines[0], "".join(lines * 2), "".join(lines).replace("16", "32"), "WARM_LAUNCH"):
+        log.write_text(bad, encoding="utf8")
+        with pytest.raises(ValueError, match="warmup launch"):
+            benchmark_results.check_launch_log(log, reports, "iq")
+
+
+def test_allocator_peak_must_match_reset_increment_and_bounds():
+    report = dict(pool_reserved_bytes=100, device_memory_peak_allocated_bytes=450)
+    before = dict(allocated_bytes=200, peak_allocated_bytes=200, reserved_bytes=300, peak_reserved_bytes=300)
+    after = dict(allocated_bytes=220, peak_allocated_bytes=400, reserved_bytes=320, peak_reserved_bytes=420)
+    snapshot = run_validation.allocator_peak(before, after)
+    assert benchmark_results.allocation_peak(snapshot, report) == 400
+    for change in (dict(after=dict(after, peak_allocated_bytes=200)), dict(peak_extra_reserved_bytes=0),
+                   dict(before=dict(before, peak_reserved_bytes=310)), dict(after=dict(after, reserved_bytes=440)),
+                   dict(after=dict(after, peak_reserved_bytes=390), peak_extra_reserved_bytes=90)):
+        with pytest.raises(ValueError, match="peak"):
+            benchmark_results.allocation_peak(dict(snapshot, **change), report)
+
+
+def test_parent_rechecks_order_and_independent_samples(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import compare_validation
+    import turboquant
+
+    model = "Qwen2.5-7B-Instruct"
+    (tmp_path / "config.json").write_text("{}", encoding="utf8")
+    output = tmp_path / "out"
+    spec = run_32k.plan(model, ["h1", "h2"], tmp_path, output)
+    with pytest.raises(ValueError, match="method order"):
+        run_32k.execute(dict(spec, jobs=spec["jobs"][::-1]), tmp_path, output)
+    with pytest.raises(ValueError, match="rounds"):
+        run_32k.execute(run_32k.plan(model, ["h1", "h1"], tmp_path, output), tmp_path, output)
+
+    monkeypatch.setattr(turboquant, "overlay", lambda: nullcontext(tmp_path))
+    monkeypatch.setattr(verify_runtime, "verify_prompts", lambda *args: None)
+    monkeypatch.setattr(run_validation, "benchmark_identity", lambda *args: "a" * 64)
+    verifier = SimpleNamespace(identity={}, check=lambda result: None)
+    monkeypatch.setattr(compare_validation, "PasskeyVerifier", lambda path: verifier)
+    monkeypatch.setattr(benchmark_results, "audit", lambda *a, **kw: {"median_e2e_s": 1.0})
+
+    def child(command, **kwargs):
+        if "stdout" not in kwargs:
+            return
+        method = command[6]
+        args = run_validation.arguments(command[7:])
+        args.mode = run_32k.DTYPES.get(method, args.mode)
+        stream = [dict(elapsed_s=i + run_32k.METHODS.index(method)) for i in range(1, 129)]
+        result = dict(config=dict(vars(args), audit_pages=False), passkey_protocol=run_validation.PASSKEY_PROTOCOL,
+                      versions=run_32k.RUNTIME["environment"], tokenizer_identity={}, build_sha256="a" * 64,
+                      requests=[dict(stream_updates=stream)] * 5)
+        digest = run_validation.write_result(args.output, result)
+        kwargs["stdout"].write("INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\n"
+                               f"INQUANT_SHUTDOWN_END\nINQUANT_RESULT_SHA256 {digest}\n")
+
+    monkeypatch.setattr(run_32k.subprocess, "run", child)
+    with pytest.raises(RuntimeError, match="h2-tq3: Repeated 32K timing trace"):
         run_32k.execute(spec, tmp_path, output)
     assert not (output / "summary.json").exists()

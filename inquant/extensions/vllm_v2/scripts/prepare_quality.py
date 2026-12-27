@@ -3,6 +3,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 from inquant.benchmarks import RULER_REVISION, RULER_TASKS, tokenizer_fingerprint
 from inquant.evaluation import EXPECTED_SIZES, fingerprint, gsm_number
@@ -24,6 +25,20 @@ MATH_OUTPUT_LIMIT = 2048
 MATH_INVENTORY = {
     "gsm8k": "906a929e0c13f724d78b29711168ae25213bf11c77e26ad9ba70e7ec08465459",
     "math500": "7204323a82a229cae4801df3c5759adee3ab26943a44ebcdbb5a080c48c4e726",
+}
+# Ordered ruler_inventory() fingerprints derived from the two 32K source
+# JSONL files. The projection excludes local model paths and generator metadata.
+RULER_INVENTORY = {
+    "qwen2": "4b214b709f949a265493f33ac308296d1129199ff6aaace534f45150c46e31ec",
+    "qwen3": "21430184c720da2403afb8aac01c9c2222d1d06d4e6a45ebfc923382b47d72c0",
+}
+# JSONL SHA-256 -> original source manifest fingerprint. A diagnostic sample
+# cannot reuse the original JSONL digest with a shortened declaration.
+RULER_MANIFESTS = {
+    "bf013881db3a4b9249b93510e5197e67282ebaceff4c1c48a815c69493a081bb":
+        "fb852a20826ed24fcdf33c165aae2e57dd6108035d8bf8c3945afbba2fdcc862",
+    "b22b2bef556c190c39792c7a7ae6e5a7e75870cb0d993135e432e7eaa71b5422":
+        "94ec077f34930f3cf0345af4006d4df8dd5aabb66bdbb1fd0274100ad26306aa",
 }
 MODEL_INPUT_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 OPTIONAL_TOKENIZER_FILES = ("vocab.json", "merges.txt")
@@ -97,6 +112,55 @@ def prepare_math(dataset, payload, tokenizer, model_type, limit):
     return samples, source, len(samples) == source["official_rows"]
 
 
+def ruler_inventory(samples):
+    return fingerprint([[row["id"], row["task"], row["context_budget"], row["answer"],
+                         row["max_new_tokens"], row["prompt_sha256"]] for row in samples])
+
+
+def published_ruler(source):
+    return (source["tasks"] == ["niah_multikey_1", "vt"] and source["context_budgets"] == [32768]
+            and source["samples_per_task"] == 500 and source["seed"] == 743)
+
+
+def validate_ruler(samples, source, model_type):
+    if not isinstance(source, dict):
+        raise ValueError("Missing RULER source manifest")
+    tasks, lengths = source.get("tasks"), source.get("context_budgets")
+    count = source.get("samples_per_task")
+    if (model_type not in RULER_INVENTORY or source.get("revision") != RULER_REVISION
+            or any(not isinstance(source.get(k), str) or not re.fullmatch("[0-9a-f]{64}", source[k])
+                   for k in ("jsonl_sha256", "dataset_fingerprint", "tokenizer_fingerprint"))
+            or model_type == "qwen3" and source.get("non_thinking") is not True
+            or not isinstance(tasks, list) or not tasks or any(t not in RULER_TASKS for t in tasks)
+            or len(set(tasks)) != len(tasks) or not isinstance(lengths, list) or not lengths
+            or any(type(n) is not int or n <= 0 for n in lengths) or len(set(lengths)) != len(lengths)
+            or type(count) is not int or count < 1 or type(source.get("seed")) is not int
+            or type(source.get("n_samples")) is not int or source["n_samples"] != len(samples)
+            or len(samples) != count * len(lengths) * len(tasks)):
+        raise ValueError("Invalid RULER source or incomplete task/length sample matrix")
+    for i, row in enumerate(samples):
+        length_index, task_index = divmod(i // count, len(tasks))
+        length, task = lengths[length_index], tasks[task_index]
+        answers = row.get("answer")
+        if (row.get("context_budget") != length or row.get("task") != task
+                or not isinstance(row["id"], str) or not row["id"].startswith(f"{length}/{task}/")
+                or not isinstance(answers, list) or not answers
+                or any(not isinstance(answer, str) or not answer for answer in answers)):
+            raise ValueError(f"Invalid RULER sample at slot {i}")
+    inventory = ruler_inventory(samples)
+    if published_ruler(source) and inventory != RULER_INVENTORY[model_type]:
+        raise ValueError("Unexpected 32K RULER case order, targets, prompts or generation budgets")
+    manifest = dict(source)
+    receipt = manifest.pop("inventory_sha256", None)
+    original = RULER_MANIFESTS.get(manifest["jsonl_sha256"])
+    if original is not None and fingerprint(manifest) != original:
+        raise ValueError("Unexpected manifest for the original 32K RULER source")
+    if original is None and receipt is None:
+        raise ValueError("Missing RULER source inventory. Prepare the JSONL again.")
+    if receipt is not None and receipt != fingerprint([manifest, inventory]):
+        raise ValueError("Prepared RULER samples differ from the source inventory")
+
+
 def prepare_ruler(path, tokenizer, model_type):
     payload = path.read_bytes()
     manifest = json.loads(path.with_suffix(".manifest.json").read_bytes())
@@ -106,22 +170,17 @@ def prepare_ruler(path, tokenizer, model_type):
             or manifest["n_samples"] != len(rows) or manifest["tokenizer_fingerprint"] != tok_hash
             or model_type == "qwen3" and not manifest.get("non_thinking", False)):
         raise ValueError("RULER input, tokenizer, revision or Qwen3 template does not match the manifest")
-    expected = {(int(n), task) for n in manifest["context_budgets"] for task in manifest["tasks"]}
-    counts = dict.fromkeys(expected, 0)
     samples = []
     for row in rows:
-        length, task = row["context_budget"], row["task"]
         if (row["dataset"] != "ruler_v1" or row["dataset_fingerprint"] != manifest["dataset_fingerprint"]
-                or row["tokenizer_fingerprint"] != tok_hash or (length, task) not in expected or task not in RULER_TASKS
-                or row["benchmark_source"] != {"repo": "NVIDIA/RULER", "revision": RULER_REVISION}
-                or not row["id"].startswith(f"{length}/{task}/")
-                or not isinstance(row["answer"], list) or not row["answer"]
-                or any(not isinstance(item, str) or not item for item in row["answer"])):
+                or row["tokenizer_fingerprint"] != tok_hash
+                or row["benchmark_source"] != {"repo": "NVIDIA/RULER", "revision": RULER_REVISION}):
             raise ValueError(f"Unexpected RULER row: {row['id']}")
-        counts[length, task] += 1
-        samples.append({key: row[key] for key in ("id", "task", "context_budget", "input_ids", "answer", "max_new_tokens")})
-    if any(n != manifest["samples_per_task"] for n in counts.values()):
-        raise ValueError("RULER task/length sample matrix is incomplete")
+        sample = {key: row[key] for key in ("id", "task", "context_budget", "input_ids", "answer", "max_new_tokens")}
+        sample["prompt_sha256"] = fingerprint(row["input_ids"])
+        samples.append(sample)
+    manifest["inventory_sha256"] = fingerprint([manifest, ruler_inventory(samples)])
+    validate_ruler(samples, manifest, model_type)
     return samples, manifest, False
 
 
@@ -144,6 +203,8 @@ def validate_prepared(prepared):
         identities = [fingerprint({key: row.get(key) for key in fields}) for row in samples]
         if fingerprint(identities + remaining) != MATH_INVENTORY[dataset]:
             raise ValueError(f"Unexpected {dataset} case IDs, order, questions or targets")
+    else:
+        validate_ruler(samples, prepared.get("source", {}), prepared.get("model_type"))
     for row in samples:
         ids = row["input_ids"]
         cap = row["max_new_tokens"]
@@ -210,8 +271,8 @@ def main():
     else:
         samples, source, full_math = prepare_math(args.dataset, args.data.read_bytes(), tokenizer, model_type, args.limit)
         max_len = 4096
-    for row in samples:
-        row["prompt_sha256"] = fingerprint(row["input_ids"])
+        for row in samples:
+            row["prompt_sha256"] = fingerprint(row["input_ids"])
     prepared = {"schema": 1, "dataset": args.dataset, "model": args.model_id or args.model.name,
                 "model_path": str(args.model.resolve()), "tokenizer_identity": tokenizer_identity(args.model, tokenizer),
                 "model_type": model_type, "model_input_sha256": hashes, "source": source,

@@ -8,11 +8,9 @@ from triton.compiler.errors import CompilationError
 from inquant.paged_kv.kernels import paged_decode
 from inquant.paged_kv.layout import PageLayout, pack_pages, pack_pages_into, unpack_pages_reference
 from inquant.triton_attention import SharedDecodeWorkspace
-from dcu_check_result import checks_passed, operator_arguments, operator_coverage, record_check
+from dcu_check_result import ATOL, RTOL, checks_passed, operator_arguments, operator_coverage, record_check
 
 
-ATOL = 0.018
-RTOL = 0.025
 ERROR_KINDS = (
     (CompilationError, "compile_failure"),
     (AssertionError, "comparison_failure"),

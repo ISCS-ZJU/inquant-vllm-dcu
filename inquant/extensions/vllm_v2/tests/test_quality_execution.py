@@ -15,13 +15,15 @@ QUESTIONS = [dict(id=str(i), question=f"Example {i}", answer="3") for i in range
 
 
 def decoding():
-    vocab = {1: r"\boxed{3}", 2: "", 18: "3", 151645: ""}
+    vocab = {1: r"\boxed{3}", 2: "", 17: "2", 18: "3", 151643: "", 151645: ""}
 
     def decode(ids, *, skip_special_tokens):
         assert skip_special_tokens
         return "".join(vocab.get(i, "") for i in ids)
 
-    return SimpleNamespace(decode=decode), frozenset(vocab)
+    tokenizer = SimpleNamespace(decode=decode, eos_token_id=151645, all_special_tokens=["<|endoftext|>"],
+                                convert_tokens_to_ids=lambda name: 151643)
+    return tokenizer, frozenset(vocab)
 
 
 @pytest.fixture(autouse=True)
@@ -52,7 +54,7 @@ def cases(*lengths):
 def prediction(sample, slot, mode, tp=1):
     tokens = len(sample["input_ids"])
     row = dict(id=sample["id"], prompt_sha256=sample["prompt_sha256"], slot=slot, input_tokens=tokens,
-               max_new_tokens=8, output_token_ids=[1, 2], output_tokens=2, finish_reason="stop",
+               max_new_tokens=8, output_token_ids=[1, 151645], output_tokens=2, finish_reason="stop",
                prediction=r"\boxed{3}", compressed_read_steps=0)
     if mode != "bf16":
         row.update(compressed_read_steps=int(tokens >= 64), sealed_pages_by_rank=[(tokens + 1) // 64] * tp)
@@ -63,6 +65,7 @@ def cache(mode, requests, sealed, decode):
     layer = dict(name="layer0", page_bytes=32768, backend="FLASH_ATTN", dtype="torch.bfloat16")
     if mode != "bf16":
         layer.update(page_bytes=7488, backend="CUSTOM", decode_mode=mode, dtype="torch.uint8", shape=[10, 1, 1, 7488],
+                     tile=32, donor_backend="triton", direct_write=False,
                      prefill_calls=requests, decode_calls=decode, donor_policy="min_error", borrow_pairs="adaptive",
                      value_backend="triton", adaptive_k_writer="triton", seal_batch_pages=128)
         if sealed:
@@ -274,6 +277,101 @@ def test_whole_math_requires_all_verified_cases():
         assert scores["diagnostic_partial"] == (n == 1)
 
 
+def ruler_cases(count=1):
+    from prepare_quality import RULER_REVISION, ruler_inventory
+
+    tasks = ["niah_multikey_1", "vt"]
+    source = dict(revision=RULER_REVISION, tasks=tasks, context_budgets=[32768], samples_per_task=count,
+                  seed=743, n_samples=count * len(tasks), jsonl_sha256="1" * 64,
+                  dataset_fingerprint="2" * 64, tokenizer_fingerprint="3" * 64)
+    samples = []
+    for task in tasks:
+        for i in range(count):
+            ids = [i + 1] * 4
+            samples.append(dict(id=f"32768/{task}/{i}", task=task, context_budget=32768, answer=["3"],
+                                max_new_tokens=8, input_ids=ids, prompt_sha256=fingerprint(ids)))
+    source["inventory_sha256"] = fingerprint([source, ruler_inventory(samples)])
+    return dict(model="fixture", model_type="qwen2", dataset="ruler_v1", max_model_len=128,
+                full_math_test_split=False, samples=samples, source=source)
+
+
+def test_ruler_pilot_cannot_be_reported_as_a_full_evaluation():
+    from compare_quality import compare
+
+    data = ruler_cases()
+    payload = json.dumps(data).encode()
+    arms = [exported(arm(payload, mode, stop=2)) for mode in ("bf16", "fused")]
+    report = compare(payload, arms[:1], arms[1:], False, 0)
+    assert report["complete_prepared_coverage"] and report["diagnostic_partial"]
+    assert report["groups"]["32768/task_macro"]["tasks"] == 2
+    data["samples"].pop()
+    with pytest.raises(ValueError, match="matrix"):
+        compare(json.dumps(data).encode(), [], [], True, 0)
+
+
+@pytest.mark.parametrize("defect", ["missing", "id", "task", "length", "count", "order", "target", "budget", "input"])
+def test_published_ruler_rejects_a_recomputed_receipt(monkeypatch, defect):
+    from prepare_quality import RULER_INVENTORY, ruler_inventory, validate_prepared
+
+    data = ruler_cases(500)
+    rows, source = data["samples"], data["source"]
+    monkeypatch.setitem(RULER_INVENTORY, "qwen2", ruler_inventory(rows))
+    validate_prepared(data)
+    if defect == "missing":
+        del rows[1:]
+    elif defect == "id":
+        rows[0]["id"] += "/2"
+    elif defect == "task":
+        rows[0]["task"] = "vt"
+    elif defect == "length":
+        source["context_budgets"] = [8192]
+    elif defect == "count":
+        source["samples_per_task"] = 1
+    elif defect == "order":
+        rows[:2] = reversed(rows[:2])
+    elif defect == "target":
+        rows[0]["answer"] = ["4"]
+    elif defect == "budget":
+        rows[0]["max_new_tokens"] -= 1
+    elif defect == "input":
+        rows[0]["input_ids"][1] += 1
+        rows[0]["prompt_sha256"] = fingerprint(rows[0]["input_ids"])
+    del source["inventory_sha256"]
+    source["inventory_sha256"] = fingerprint([source, ruler_inventory(rows)])
+    with pytest.raises(ValueError, match="RULER"):
+        validate_prepared(data)
+
+
+def test_ruler_pilot_requires_its_own_manifest_and_ordered_inventory():
+    from prepare_quality import RULER_MANIFESTS, ruler_inventory, validate_prepared
+
+    data = ruler_cases()
+    source = data["source"]
+    data["samples"][0]["answer"] = ["4"]
+    with pytest.raises(ValueError, match="inventory"):
+        validate_prepared(data)
+    del source["inventory_sha256"]
+    source["jsonl_sha256"] = next(iter(RULER_MANIFESTS))
+    source["inventory_sha256"] = fingerprint([source, ruler_inventory(data["samples"])])
+    with pytest.raises(ValueError, match="manifest"):
+        validate_prepared(data)
+
+
+@pytest.mark.parametrize("eos", [151643, 151645])
+def test_quality_generation_cannot_hide_eos_or_relabel_truncation(eos):
+    from run_quality import checked_prediction
+
+    tokenizer, vocab = decoding()
+    row = dict(slot=0, max_new_tokens=3, finish_reason="stop", output_token_ids=[17, 18, eos], prediction="23")
+    assert checked_prediction(row, tokenizer, vocab) == "23"
+    for ids in ([17, eos, 18], [17, eos, eos], [17, 18], [2, 17, 18]):
+        with pytest.raises(ValueError, match="EOS"):
+            checked_prediction(dict(row, output_token_ids=ids), tokenizer, vocab)
+    with pytest.raises(ValueError, match="EOS"):
+        checked_prediction(dict(row, finish_reason="length"), tokenizer, vocab)
+    assert checked_prediction(dict(row, finish_reason="length", output_token_ids=[2, 17, 18]), tokenizer, vocab) == "23"
+
+
 @pytest.mark.parametrize("suffix", ["\ufffd", " \ufffd"])
 def test_only_incomplete_last_character_at_the_token_cap_is_tolerated(suffix):
     from run_quality import checked_prediction
@@ -293,7 +391,7 @@ def test_prefill_only_completion_needs_no_decode_workspace(length):
 
     payload = json.dumps(cases(length)).encode()
     candidate = arm(payload, "fused")
-    candidate["records"][0].update(output_token_ids=[1], output_tokens=1, compressed_read_steps=0)
+    candidate["records"][0].update(output_token_ids=[151645], prediction="", output_tokens=1, compressed_read_steps=0)
     for worker in candidate["cache_by_rank"]:
         worker["decode_workspace_bytes"] = 0
         worker["layers"][0]["decode_calls"] = 0

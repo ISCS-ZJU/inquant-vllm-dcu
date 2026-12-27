@@ -8,9 +8,10 @@ from time import perf_counter
 from uuid import uuid4
 
 from prepare_quality import digest, quality_tokenizer, validate_prepared
-from run_validation import (add_mode_argument, configure_runtime, create_engine, method_label,
-                            require_mapped_tokens, runtime_versions, tensor_parallel_shape, validate_adaptive_k,
-                            validate_rank_caches, validate_rank_probes, write_result)
+from run_validation import (add_mode_argument, configure_runtime, create_engine, method_label, passkey_stops,
+                            require_mapped_tokens, runtime_versions, start_counters, tensor_parallel_shape,
+                            validate_adaptive_k, validate_counter_deltas, validate_rank_caches, validate_rank_probes,
+                            write_result)
 
 
 # A checkpoint is usable only after all its requests pass the Worker checks.
@@ -50,7 +51,16 @@ def checked_prediction(record, tokenizer, vocabulary):
     """Reconstruct the scoring input, independently of the shard's saved text."""
     ids = record["output_token_ids"]
     require_mapped_tokens(ids, vocabulary)
-    decoded = tokenizer.decode(ids, skip_special_tokens=True)
+    # The quality sampler stops at the first EOS. Never join answer text on
+    # opposite sides of a stop token, even if the saved text also does so.
+    stops = passkey_stops(tokenizer, {})
+    cap = record["max_new_tokens"]
+    ended = bool(ids) and ids[-1] in stops
+    if (not ids or len(ids) > cap or any(token in stops for token in ids[:-1])
+            or record["finish_reason"] != ("stop" if ended else "length")
+            or not ended and len(ids) != cap):
+        raise ValueError(f"Prediction conflicts with EOS or length limit at slot {record['slot']}")
+    decoded = tokenizer.decode(ids[:-1] if ended else ids, skip_special_tokens=True)
     saved = record["prediction"]
     if saved != decoded:
         # vLLM can buffer the last incomplete UTF-8 character at a length cap.
@@ -93,7 +103,8 @@ async def generate(engine, args, case, slot, previous):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
-    params = SamplingParams(temperature=0, max_tokens=case["max_new_tokens"], output_kind=RequestOutputKind.FINAL_ONLY)
+    params = SamplingParams(temperature=0, max_tokens=case["max_new_tokens"], ignore_eos=False,
+                            stop_token_ids=args.stop_token_ids, output_kind=RequestOutputKind.FINAL_ONLY)
     start = perf_counter()
     final = None
     async for update in engine.generate({"prompt_token_ids": case["input_ids"]}, params, f"quality-{slot}"):
@@ -129,14 +140,6 @@ def quality_settings(args):
 
 def placement(reports):
     return [(row["device"], row["worker"], row["pool_pages"], row["pool_reserved_bytes"]) for row in reports]
-
-
-def start_counters(reports, mode):
-    if mode == "bf16":
-        return []
-    return [{layer["name"]: [layer["prefill_calls"], layer["decode_calls"],
-                             (layer.get("adaptive_k") or {}).get("page_heads", 0)]
-             for layer in report["layers"]} for report in reports]
 
 
 def batch_digest(header, batch, records):
@@ -177,29 +180,22 @@ def validate_batch(args, shape, batch, rows):
     starts = batch["start_counters"]
     if len(starts) != (tp if packed else 0):
         raise ValueError("Missing initial layer counters")
-    for i, report in enumerate(reports):
+    if packed:
+        validate_counter_deltas(starts, reports, prefill=len(rows), decode=decodes,
+                                page_heads=sealed * shape[0] if args.borrow_pairs == "adaptive" else 0)
+    for report in reports:
         names = {layer["name"] for layer in report["layers"]}
         if (not report["device"] or report["block_size"] != block or len(names) != shape[2]
                 or any(not layer["backend"] for layer in report["layers"])
-                or report["pool_pages"] <= 0 or report["pool_reserved_bytes"] <= 0
-                or packed and set(starts[i]) != names):
+                or report["pool_pages"] <= 0 or report["pool_reserved_bytes"] <= 0):
             raise ValueError("Inconsistent Worker placement or layer inventory")
         if not packed:
             continue
         if args.mode == "fused" and decodes and report["decode_workspace_bytes"] <= 0:
             raise ValueError("Missing fused decode workspace")
-        for layer in report["layers"]:
-            prefill, decode, page_heads = starts[i][layer["name"]]
-            if (min(prefill, decode, page_heads) < 0
-                    or layer["prefill_calls"] - prefill != len(rows)
-                    or layer["decode_calls"] - decode != decodes):
-                raise ValueError("Layer counter deltas do not match the verified batch")
-            if args.borrow_pairs == "adaptive":
-                if sealed and not decodes:
-                    validate_adaptive_k(layer, shape[0])
-                total = (layer.get("adaptive_k") or {}).get("page_heads", 0)
-                if total - page_heads != sealed * shape[0]:
-                    raise ValueError("Adaptive K decisions do not match sealed pages")
+        if args.borrow_pairs == "adaptive" and sealed and not decodes:
+            for layer in report["layers"]:
+                validate_adaptive_k(layer, shape[0])
 
 
 def verified_prefix(args, header, shape, batches, records):
@@ -316,6 +312,7 @@ def main():
             or any(c not in "0123456789abcdef" for c in args.source_sha256)):
         cli.error("Use a valid shard range, source digest, tensor parallel size and per-rank budget")
     decoding = quality_tokenizer(data, args.model)
+    args.stop_token_ids = passkey_stops(decoding[0], {})
     quality_settings(args)
     weights = args.weights_manifest.read_bytes()
     if not weights.strip():

@@ -6,10 +6,11 @@ import json
 import math
 from pathlib import Path
 from statistics import median
+from types import SimpleNamespace
 
 from run_validation import (
     LEGACY_PASSKEY_PROTOCOL, PASSKEY_PROTOCOL, make_prompt, method_label, passkey_result, passkey_stops,
-    shutdown_issues, token_vocabulary, tokenizer_identity, validate_worker_mode,
+    READABLE_PROTOCOLS, shutdown_issues, token_vocabulary, tokenizer_identity, validate_execution, validate_worker_mode,
 )
 
 REFERENCES = {"fused": "reference", "uniform-fused": "uniform"}
@@ -31,17 +32,17 @@ def request_identity(row):
     return tuple(row.get(k) for k in ("trial", "prompt_sha256", "prompt_tokens", "output_tokens", "passkey"))
 
 
-def check_protocol(result, *, tokenizer=None, vocabulary=None):
+def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=False):
     config = result["config"]
     protocol = result.get("passkey_protocol")
     stops = result.get("passkey_stop_token_ids")
     if protocol is not None:
-        if (protocol not in (PASSKEY_PROTOCOL, LEGACY_PASSKEY_PROTOCOL) or not isinstance(stops, list) or not stops
+        if (protocol not in READABLE_PROTOCOLS or not isinstance(stops, list) or not stops
                 or not all(type(t) is int and t >= 0 for t in stops)):
             raise ValueError("Invalid passkey protocol or stop tokens")
     elif stops is not None or "diagnostic_only" in config:
         raise ValueError("Missing passkey protocol")
-    if config.get("audit_pages", False) not in (False, "0"):
+    if not allow_page_audit and config.get("audit_pages", False) not in (False, "0"):
         raise ValueError("Page audit adds synchronization and cannot be used for timing comparisons")
     rows, warmups = result["requests"], result.get("warmup_requests", [])
     if not rows:
@@ -189,7 +190,7 @@ def load_result(path, *, allow_legacy=True):
     if raw is None:
         raise ValueError(f"Missing result: {path}")
     result = json.loads(raw)
-    protocols = (PASSKEY_PROTOCOL, LEGACY_PASSKEY_PROTOCOL) if allow_legacy else (PASSKEY_PROTOCOL,)
+    protocols = READABLE_PROTOCOLS if allow_legacy else (PASSKEY_PROTOCOL,)
     if result.get("passkey_protocol") not in protocols:
         raise ValueError(f"{path}: missing or invalid passkey protocol")
     if not result.get("build_sha256"):
@@ -218,7 +219,7 @@ class PasskeyVerifier:
             self.prompts[length, key] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
         return self.prompts[length, key]
 
-    def check(self, result):
+    def check(self, result, *, allow_page_audit=False):
         mode = result["config"]["mode"]
         legacy = result["passkey_protocol"] == LEGACY_PASSKEY_PROTOCOL
         if result["passkey_stop_token_ids"] != self.stops:
@@ -229,7 +230,7 @@ class PasskeyVerifier:
                     for k in ("files", "chat_template_sha256"))
                     or not all(identity.get(k) for k in ("transformers", "tokenizers"))):
                 raise ValueError(f"{mode}: checkpoint or tokenizer differs from the recorded run")
-        check_protocol(result, tokenizer=self.tokenizer, vocabulary=self.vocabulary)
+        check_protocol(result, tokenizer=self.tokenizer, vocabulary=self.vocabulary, allow_page_audit=allow_page_audit)
         reports = worker_caches(result)
         if len(reports) != result["config"].get("tensor_parallel_size", 1):
             raise ValueError(f"{mode}: missing rank reports")
@@ -239,9 +240,12 @@ class PasskeyVerifier:
             if ("num_hidden_layers" in self.config
                     and len(report["layers"]) != self.config["num_hidden_layers"]):
                 raise ValueError(f"{mode}: layer count differs from local checkpoint")
-        rows = result["requests"] + result["warmup_requests"]
-        if "profile_request" in result:
-            rows.append(result["profile_request"])
+        rows = result["warmup_requests"] + ([result["profile_request"]] if "profile_request" in result else [])
+        rows += result["requests"]
+        if result["passkey_protocol"] == PASSKEY_PROTOCOL or "execution_start" in result:
+            kv_heads = self.config.get("num_key_value_heads", 0) // len(reports)
+            validate_execution(result.get("execution_start"), reports, rows, SimpleNamespace(**result["config"]),
+                               kv_heads)
         for row in rows:
             if row["prompt_sha256"] != self.prompt_hash(row["prompt_tokens"], row["passkey"]):
                 raise ValueError(f"{mode}: prompt differs from local checkpoint for {row['trial']}")

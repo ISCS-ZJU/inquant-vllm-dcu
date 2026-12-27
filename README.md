@@ -25,7 +25,7 @@ python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 
 这些命令检查海光 Worker 的缓存页分配与回收、Triton 写页、融合解码和 V 量化。多卡部署还可运行[双卡和四卡张量并行检查](inquant/extensions/vllm_v2/scripts/check_tensor_parallel.py)或[组合检查](inquant/extensions/vllm_v2/scripts/run_dcu_audit.py)。
 
-组合检查按本次选择的页大小、解码分块和输入用例核对算子报告。缺项、重复项、未知项或必测项失败都会导致检查失败。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，请保证两者的设备列表及顺序一致。
+组合检查的 `smoke` 阶段要求 BF16 和参考解码各自产生与日志摘要、模型和启动参数一致的结果。验收海光算子时，请运行 `python "$checks/run_dcu_audit.py" --phase operators --output outputs/dcu`。该命令按本次选择的页大小、解码分块和输入用例核对报告，同时检查海光运行环境、数值容差和错误记录。缺项、重复项、未知项或必测项失败都会导致检查失败。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，请保证两者的设备列表及顺序一致。
 
 排查页表问题时，可设置 `INQUANT_V2_AUDIT_PAGES=1`，检查活动页是否重复、越界或改变已封存页的映射。该检查会触发设备同步，正式计时请关闭。组合检查的 benchmark 阶段按 Qwen2.5-7B-Instruct 单卡配置，每卡 KV 池为 3 GiB，每次生成 32 个 token，每种输入长度计时 2 次。其他模型请按下文设置各自的 KV 池预算。张量并行检查每卡预留 512 MiB，两个 32B 模型用双卡检查 BF16 时，请指定 `--prompt-lengths 3967`，以容纳额外生成的 32 个 token。复测表中 32K 结果请使用下方相应的命令。
 
@@ -36,6 +36,8 @@ python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 离线引擎默认最多等待 60 秒让工作进程退出，显式传入的超时值优先。这个上限仅用于进程清理，保持原有的请求排空策略。关闭调用成功返回后，析构函数再次调用关闭方法不会重复释放资源。组合检查和 TurboQuant 32K 启动脚本还会在子进程退出后核对完整日志。缺少关闭起止标记或 `MPClient: complete`、出现强制终止或 `AsyncLLM` 析构异常时，即使子进程返回 0 也会判定失败。
 
 单独运行时，请等生成进程正常退出，再运行 `compare_validation.py`。每个 JSON 文件都要有同目录、同名的 `.log` 文件，包含标准输出和标准错误。比较脚本核对退出标记、JSON 文件的 SHA-256 和各卡 Worker 上报的解码模式与工作区大小。脚本还会用本地分词器重建输入，检查整段输出的每个 token ID 是否有对应词条，并按上述口令规则重新判答。若模型目录已移动，可传入 `--model` 指定同一检查点的新路径。
+
+使用压缩缓存时，脚本会核对每卡每层的预填充和解码调用增量。每条请求应有一次预填充，生成的首个 token 来自预填充，其余每个 token 各需一次解码。计数包含预热、正式计时和单独采样的请求，耗时统计仅使用正式计时请求。
 
 CPU 回归测试覆盖参考计算、参数和数据校验。无加速卡时，依赖设备的用例会跳过。Linux CI 另用 `inquant[triton-check]` 离线编译 Triton 内核并通过 CPU 解释器测试归约。海光内核的编译和执行仍需在配套环境中验证。
 

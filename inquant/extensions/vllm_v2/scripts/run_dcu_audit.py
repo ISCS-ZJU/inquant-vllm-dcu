@@ -9,8 +9,9 @@ import subprocess
 import sys
 from tempfile import mkdtemp
 
-from dcu_check_result import checks_passed, operator_arguments, operator_coverage
-from run_validation import INQUANT_DCU, shutdown_issues
+from compare_validation import PasskeyVerifier, load_result
+from dcu_check_result import checks_passed, operator_arguments, operator_coverage, operator_evidence
+from run_validation import INQUANT_DCU, arguments, benchmark_identity, shutdown_issues
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,29 @@ def operator_status(path, argv=()):
     if issues:
         failures.append({"check": "operator_coverage", "required": True,
                          "error_kind": "invalid_coverage", "issues": issues})
-    return not issues, failures
+    evidence = operator_evidence(report)
+    if evidence:
+        failures.append({"check": "operator_evidence", "required": True,
+                         "error_kind": "invalid_evidence", "issues": evidence})
+    return not failures, failures
+
+
+def verify_smoke(step, run_dir, env):
+    path = run_dir / f"{step.name}.json"
+    result = load_result(path, allow_legacy=False)
+    try:
+        args = arguments(step.command[2:])
+    except SystemExit as error:
+        raise ValueError("Invalid smoke command") from error
+    expected = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+    expected["audit_pages"] = env.get("INQUANT_V2_AUDIT_PAGES") == "1"
+    if args.output != path or step.name != f"smoke-{args.mode}" or result["config"] != expected:
+        raise ValueError("Smoke result differs from the requested mode, inputs or output path")
+    verifier = PasskeyVerifier(args.model)
+    if (result["tokenizer_identity"] != verifier.identity
+            or result["build_sha256"] != benchmark_identity(args.model, verifier.identity)):
+        raise ValueError("Smoke result differs from the current tokenizer or build")
+    verifier.check(result, allow_page_audit=True)
 
 
 def execute(steps, run_dir, env):
@@ -125,6 +148,11 @@ def execute(steps, run_dir, env):
                     details["operator_report_error"] = "Operator report failed"
             except (OSError, ValueError) as error:
                 details["operator_report_error"] = f"{type(error).__name__}: {error}"
+        elif step.name.startswith("smoke-") and not code:
+            try:
+                verify_smoke(step, run_dir, env)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, ImportError) as error:
+                details["smoke_report_error"] = f"{type(error).__name__}: {error}"
         elif step.name == "uniform" and "--diagnostic-only" in step.command and not code:
             try:
                 diagnostic = json.loads((run_dir / "uniform.json").read_text(encoding="utf-8"))
@@ -149,7 +177,7 @@ def execute(steps, run_dir, env):
         if details.get("shutdown_issues"):
             print(f"Engine shutdown failed for {step.name}. See {log}", file=sys.stderr)
             return 1
-        if "operator_report_error" in details or "diagnostic_report_error" in details:
+        if any(name.endswith("_report_error") for name in details):
             print(f"Could not verify the {step.name} report. See {run_dir / 'steps.jsonl'}", file=sys.stderr)
             return 1
     print(f"Results: {run_dir}")

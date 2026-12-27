@@ -140,7 +140,10 @@ def test_matching_algorithm_pairs_do_not_use_bf16_as_exact_output_reference(
     verifier = PasskeyVerifier(tmp_path)
     control.update(passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=[1],
                    tokenizer_identity=verifier.identity)
-    layer = dict(backend="CUSTOM", dtype="torch.uint8", decode_mode="reference",
+    control["execution_start"] = [{"layer0": [5, 8, 0]}]
+    layer = dict(name="layer0", backend="CUSTOM", dtype="torch.uint8", decode_mode="reference",
+                 tile=32, donor_backend="torch", direct_write=False, active_tokens=256, sealed_pages=4,
+                 prefill_calls=9, decode_calls=12,
                  donor_policy="uniform" if reference == "uniform" else "min_error")
     control["cache"].update(layers=[layer], decode_workspace_bytes=0)
     for row in control["requests"] + control["warmup_requests"]:

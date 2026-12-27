@@ -111,3 +111,75 @@ def test_old_reports_require_explicit_compatibility_and_matching_workspace(valid
     val.validate_worker_mode(data, mode, allow_legacy=True)
     with pytest.raises(RuntimeError, match="workspace"):
         val.validate_worker_mode(data, opposite, allow_legacy=True)
+
+
+@pytest.mark.parametrize("setting,value", [("tile", 64), ("donor_backend", "triton"), ("direct_write", True)])
+def test_report_captures_dispatch_for_every_layer(validation, setting, value):
+    val, report = validation
+    args = SimpleNamespace(mode="fused", block_size=64, tensor_parallel_size=2,
+                           tile=32, donor="torch", direct_write=False)
+    ranks = [report("fused"), report("fused")]
+    val.validate_rank_caches(ranks, args, (1, 128, 2))
+    layer = ranks[1]["layers"][1]
+    layer[setting] = value
+    with pytest.raises(RuntimeError, match="Worker tile"):
+        val.validate_rank_caches(ranks, args, (1, 128, 2))
+    del layer[setting]
+    with pytest.raises(RuntimeError, match="Worker tile"):
+        val.validate_rank_caches(ranks, args, (1, 128, 2))
+
+
+@pytest.mark.parametrize("defect", ["stale", "short", "extra", "renamed", "duplicate", "negative",
+                                    "not_integer", "missing_rank", "missing_snapshot", "wrong_length"])
+def test_execution_deltas_include_warmup_profile_and_measured_requests(validation, defect):
+    val, report = validation
+    args = SimpleNamespace(mode="fused", block_size=64)
+    ranks = [report("fused"), report("fused")]
+    # Initialization is unrelated to the number of benchmark requests.
+    ranks[1]["layers"][0].update(prefill_calls=13, decode_calls=41)
+    starts = val.start_counters(ranks, args.mode)
+    requests = [dict(prompt_tokens=255, output_tokens=32) for _ in range(4)]
+    for rank in ranks:
+        for layer in rank["layers"]:
+            layer["prefill_calls"] += 4
+            layer["decode_calls"] += 124
+            layer.update(active_tokens=286, sealed_pages=4)
+    val.validate_execution(starts, ranks, requests, args, 1)
+    layer = ranks[1]["layers"][1]
+    if defect == "stale":
+        layer.update(prefill_calls=2, decode_calls=32)
+    elif defect == "short":
+        layer["decode_calls"] -= 1
+    elif defect == "extra":
+        layer["prefill_calls"] += 1
+    elif defect == "renamed":
+        layer["name"] = "unknown"
+    elif defect == "duplicate":
+        layer["name"] = "layer0"
+    elif defect == "negative":
+        starts[1]["layer1"][0] = -1
+    elif defect == "not_integer":
+        starts[1]["layer1"][0] = True
+    elif defect == "missing_rank":
+        starts.pop()
+    elif defect == "missing_snapshot":
+        starts = None
+    elif defect == "wrong_length":
+        layer["active_tokens"] -= 1
+    with pytest.raises(ValueError):
+        val.validate_execution(starts, ranks, requests, args, 1)
+
+
+def test_adaptive_selection_must_cover_every_sealed_page(validation):
+    val, report = validation
+    ranks = [report("fused")]
+    for layer in ranks[0]["layers"]:
+        layer["adaptive_k"] = {"page_heads": 8}
+    starts = val.start_counters(ranks, "fused")
+    for layer in ranks[0]["layers"]:
+        layer.update(prefill_calls=8, decode_calls=890)
+        layer["adaptive_k"]["page_heads"] += 7 * 511 * 4
+    val.validate_counter_deltas(starts, ranks, prefill=7, decode=889, page_heads=14308)
+    ranks[0]["layers"][1]["adaptive_k"]["page_heads"] -= 4
+    with pytest.raises(ValueError, match="counter deltas"):
+        val.validate_counter_deltas(starts, ranks, prefill=7, decode=889, page_heads=14308)

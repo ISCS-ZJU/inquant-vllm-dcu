@@ -8,7 +8,8 @@ from pathlib import Path
 from inquant_vllm_v2.report import MemoryReporter
 from run_validation import (
     add_mode_argument, configure_runtime, create_engine, make_prompt, runtime_versions, tensor_parallel_shape,
-    passkey_result, passkey_stops, validate_rank_caches, validate_rank_probes, write_result,
+    passkey_result, passkey_stops, start_counters, validate_execution, validate_rank_caches, validate_rank_probes,
+    write_result,
 )
 
 
@@ -46,6 +47,7 @@ async def check(args):
         validate_rank_probes(probes, tp)
         reports = await engine.collective_rpc("inquant_v2_report")
         validate_rank_caches(reports, args, shape, check_execution=False)
+        execution_start = start_counters(reports, args.mode)
         params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True,
                                 output_kind=RequestOutputKind.FINAL_ONLY)
         for length in args.prompt_lengths:
@@ -60,17 +62,18 @@ async def check(args):
                         or response.outputs[0].finish_reason != "length"):
                     raise RuntimeError(f"Incomplete request for {trial}")
                 output = response.outputs[0]
-                rows.append({"key": key, "prompt_tokens": length,
+                rows.append({"key": key, "prompt_tokens": length, "output_tokens": len(output.token_ids),
                              **passkey_result(tokenizer, output.token_ids, stops, key),
                              "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
                              "token_ids": list(output.token_ids), "text": output.text})
                 print(f"TP_END {trial} {rows[-1]['correct']}", flush=True)
         reports = await engine.collective_rpc("inquant_v2_report")
         validate_rank_caches(reports, args, shape)
+        validate_execution(execution_start, reports, rows, args, shape[0])
     finally:
         engine.shutdown()
     return {"config": vars(args), "versions": runtime_versions(), "ranks": probes, "kv_heads_per_rank": shape[0],
-            "cache_by_rank": reports, "requests": rows}
+            "cache_by_rank": reports, "execution_start": execution_start, "requests": rows}
 
 
 if __name__ == "__main__":

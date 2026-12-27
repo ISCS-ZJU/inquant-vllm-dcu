@@ -15,8 +15,9 @@ from time import perf_counter
 UNIFORM_MODES = ("uniform", "uniform-fused")
 FUSED_MODES = ("fused", "uniform-fused")
 INQUANT_DCU = "InQuant_DCU"
-PASSKEY_PROTOCOL = "exact-before-eos-v2"
+PASSKEY_PROTOCOL = "exact-before-eos-v3"
 LEGACY_PASSKEY_PROTOCOL = "exact-before-eos-v1"
+READABLE_PROTOCOLS = (PASSKEY_PROTOCOL, "exact-before-eos-v2", LEGACY_PASSKEY_PROTOCOL)
 
 
 def tokenizer_identity(model, tokenizer):
@@ -80,7 +81,7 @@ def parse_borrow_pairs(value):
     return value if value == "adaptive" else int(value)
 
 
-def arguments():
+def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--platform", choices=("dcu",), default="dcu")
@@ -119,7 +120,7 @@ def arguments():
     parser.add_argument("--seal-batch-pages", type=int, help="Override full-page batching during InQuant prefill")
     parser.add_argument("--tile", choices=[16, 32, 64], type=int, default=32)
     parser.add_argument("--keys", type=int, nargs="+", default=[87264, 31957, 64083])
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.diagnostic_only and args.mode not in UNIFORM_MODES:
         parser.error("--diagnostic-only is limited to uniform ablations")
     if not args.model.is_dir() or not (args.model / "config.json").is_file():
@@ -234,6 +235,13 @@ def validate_worker_mode(report, mode, *, check_execution=True, allow_legacy=Fal
             raise RuntimeError(f"Worker did not apply the requested decode mode {mode}: {row}")
 
 
+def validate_dispatch(layer, args):
+    if (type(layer.get("tile")) is not int or layer["tile"] != getattr(args, "tile", 32)
+            or layer.get("donor_backend") != getattr(args, "donor", "torch")
+            or layer.get("direct_write") is not getattr(args, "direct_write", False)):
+        raise RuntimeError(f"Worker tile, donor backend or direct write differs at {layer['name']}")
+
+
 def validate(report, args, *, check_execution=True, kv_heads=4, allow_legacy=False):
     if not report["model_runner_v2"] or not report["layers"]:
         raise RuntimeError(f"Missing Model Runner V2 allocations: {report['runner']}")
@@ -248,6 +256,8 @@ def validate(report, args, *, check_execution=True, kv_heads=4, allow_legacy=Fal
     value_group_size = getattr(args, "value_group_size", 64)
     page_bytes = PageLayout(args.block_size, kv_heads, value_group_size=value_group_size).page_bytes
     for row in report["layers"]:
+        if not allow_legacy:
+            validate_dispatch(row, args)
         if row["shape"][1:] != [1, 1, row["page_bytes"]] or row["page_bytes"] != page_bytes:
             raise RuntimeError(f"Missing packed allocation: {row}")
         elif check_execution and (row["prefill_calls"] == 0 or row["decode_calls"] == 0):
@@ -321,6 +331,68 @@ def validate_rank_caches(reports, args, shape, *, check_execution=True, allow_le
         if (len(report["layers"]) != layers
                 or any(row["page_bytes"] != page_bytes for row in report["layers"])):
             raise RuntimeError(f"Unexpected layer count or per-rank KV page size in {report['runner']}")
+
+
+def start_counters(reports, mode):
+    """Copy the live counters before any requests, including warmups."""
+    if mode not in ("fused", "reference", *UNIFORM_MODES):
+        return []
+    return _layer_counters(reports)
+
+
+def _layer_counters(reports):
+    starts = []
+    for report in reports:
+        rank = {}
+        for layer in report["layers"]:
+            name = layer["name"]
+            if not isinstance(name, str) or not name or name in rank:
+                raise ValueError("Invalid or duplicate Worker layer name")
+            adaptive = layer.get("adaptive_k")
+            rank[name] = [layer["prefill_calls"], layer["decode_calls"],
+                          0 if adaptive is None else adaptive["page_heads"]]
+        starts.append(rank)
+    return starts
+
+
+def validate_counter_deltas(starts, reports, *, prefill, decode, page_heads):
+    """Each request prefills once. Its first generated token needs no decode call."""
+    ends = _layer_counters(reports)
+    if not isinstance(starts, list) or not ends or len(starts) != len(ends):
+        raise ValueError("Missing initial Worker counters")
+    for rank, (before, after) in enumerate(zip(starts, ends, strict=True)):
+        if not isinstance(before, dict) or not after or before.keys() != after.keys():
+            raise ValueError(f"Worker layer inventory changed on rank {rank}")
+        for name, final in after.items():
+            initial = before[name]
+            if (not isinstance(initial, list) or len(initial) != 3
+                    or any(type(n) is not int or n < 0 for n in initial + final)):
+                raise ValueError(f"Invalid Worker counters at rank {rank}, layer {name}")
+            delta = tuple(b - a for a, b in zip(initial, final, strict=True))
+            if delta != (prefill, decode, page_heads):
+                raise ValueError(f"Worker counter deltas at rank {rank}, layer {name}: "
+                                 f"got {delta}, expected {(prefill, decode, page_heads)}")
+
+
+def validate_execution(starts, reports, requests, args, kv_heads):
+    if args.mode not in ("fused", "reference", *UNIFORM_MODES):
+        return
+    decodes = sum(row["output_tokens"] - 1 for row in requests)
+    lengths = [row["prompt_tokens"] + row["output_tokens"] - 1 for row in requests]
+    pages = sum(n // args.block_size for n in lengths)
+    adaptive = getattr(args, "borrow_pairs", 16) == "adaptive"
+    if adaptive and kv_heads < 1:
+        raise ValueError("Missing per-rank head count for adaptive K")
+    validate_counter_deltas(starts, reports, prefill=len(requests), decode=decodes,
+                            page_heads=pages * kv_heads if adaptive else 0)
+    for report in reports:
+        for layer in report["layers"]:
+            validate_dispatch(layer, args)
+            if (layer["active_tokens"] != lengths[-1]
+                    or layer["sealed_pages"] != lengths[-1] // args.block_size):
+                raise ValueError(f"Worker final cache length differs at {layer['name']}")
+            if adaptive and pages:
+                validate_adaptive_k(layer, kv_heads)
 
 
 def create_async_engine(engine_args):
@@ -532,6 +604,7 @@ async def benchmark(args):
         reports = await engine.collective_rpc("inquant_v2_report")
         # 单卡也按模型的真实 KV head 数和层数检查分配。
         validate_rank_caches(reports, args, shape, check_execution=False)
+        execution_start = start_counters(reports, args.mode)
         if not record_stream:
             warmups.append(await request(min(args.prompt_lengths), args.keys[0], "warmup"))
         for length in args.prompt_lengths:
@@ -553,6 +626,8 @@ async def benchmark(args):
                                              measure_memory=getattr(args, "measure_memory_peaks", False)))
         reports = await engine.collective_rpc("inquant_v2_report")
         validate_rank_caches(reports, args, shape)
+        extra = [profile_request] if profile_request is not None else []
+        validate_execution(execution_start, reports, warmups + extra + results, args, shape[0])
         if tp == 1:
             report, = reports
         for row in results:
@@ -568,7 +643,7 @@ async def benchmark(args):
         engine.shutdown()
     result = dict(config={**vars(args), "audit_pages": audit_pages}, versions=runtime_versions(),
                   passkey_protocol=PASSKEY_PROTOCOL, passkey_stop_token_ids=stops, tokenizer_identity=identity,
-                  requests=results, max_model_len=max_len,
+                  requests=results, max_model_len=max_len, execution_start=execution_start,
                   build_sha256=build_sha256, warmup_requests=warmups,
                   fixed_output_length=True, ignore_eos=True,
                   timing_scope={"start": "submit_to_engine", "end": "last_delivered_token",

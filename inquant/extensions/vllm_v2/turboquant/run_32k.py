@@ -123,11 +123,15 @@ def execute(spec, weights, output):
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
         from compare_validation import PasskeyVerifier, load_result
-        from run_validation import benchmark_identity
+        from run_validation import arguments, benchmark_identity
     finally:
         sys.path.pop(0)
 
     model = spec["model"]
+    rounds = spec["rounds"]
+    if (not rounds or tuple(rounds) != tuple(b for b in ROUNDS if b in rounds)
+            or spec != plan(model, rounds, weights, output)):
+        raise ValueError("Unexpected rounds, method order or launch arguments")
     output.mkdir(parents=True, exist_ok=False)
     (output / "plan.json").write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
     python = [sys.executable, "-B", "-u"]
@@ -136,7 +140,7 @@ def execute(spec, weights, output):
     verifier = PasskeyVerifier(weights)
     verify_prompts(model, weights, RUNTIME, verifier)
     expected_build = benchmark_identity(weights, verifier.identity)
-    inputs, generations, rows = {}, {}, {}
+    inputs, generations, rows, measured = {}, {}, {}, set()
     with turboquant.overlay() as overlay:
         for job in spec["jobs"]:
             block, method = job["round"], job["method"]
@@ -149,19 +153,23 @@ def execute(spec, weights, output):
                                stdout=stream, stderr=subprocess.STDOUT)
             try:
                 result = load_result(output / f"{tag}.json", allow_legacy=False)
-                cfg = MODELS[model]
-                expected = dict(mode="fused" if method == "iq" else DTYPES.get(method, method),
-                                tensor_parallel_size=cfg.tp, prompt_lengths=[32640], decode_tokens=128,
-                                keys=KEYS[block[0]], repetitions=5, warmups_per_length=2,
-                                block_size=64, measure_memory_peaks=True, profile_trace=None)
-                if any(result["config"][k] != v for k, v in expected.items()):
-                    raise ValueError("Unexpected method or 32K request configuration")
                 if (result["build_sha256"] != expected_build or result.get("tokenizer_identity") != verifier.identity
                         or any(result["versions"].get(k) != RUNTIME["environment"][k]
                                for k in ("torch", "triton", "vllm", "vllm_hcu"))):
                     raise ValueError("Unexpected benchmark build, tokenizer or runtime")
                 verifier.check(result)
-                row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations)
+                # Reparse the exact command including defaults, output path and TQ's dtype override.
+                args = arguments(job["args"])
+                expected = dict(vars(args), model=str(args.model), output=str(args.output),
+                                mode=DTYPES.get(method, args.mode), audit_pages=False)
+                if result["config"] != expected:
+                    raise ValueError("Unexpected round, method or 32K request configuration")
+                row = audit(result, MODELS[model], method, KEYS[block[0]], inputs, generations, log=log)
+                # Relabelling and rehashing an old result must not create a second timing sample.
+                trace = tuple(u["elapsed_s"] for r in result["requests"] for u in r["stream_updates"])
+                if trace in measured:
+                    raise ValueError("Repeated 32K timing trace")
+                measured.add(trace)
             except (OSError, KeyError, ValueError, TypeError, RuntimeError) as error:
                 raise RuntimeError(f"Invalid result for {tag}: {error}. See {log}") from error
             rows.setdefault(block, {})[method] = row

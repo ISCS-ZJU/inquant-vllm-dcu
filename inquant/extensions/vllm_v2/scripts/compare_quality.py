@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from inquant.benchmarks import ruler_score
 from inquant.evaluation import GSM8K_GRADER, gsm_number, last_boxed
 
-from prepare_quality import digest, quality_tokenizer, validate_prepared
+from prepare_quality import digest, published_ruler, quality_tokenizer, validate_prepared
 from run_quality import checked_prediction, placement, quality_settings, record_matches, verified_prefix
 from run_validation import write_result
 
@@ -149,6 +149,7 @@ def diagnostic(grade, row):
 def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *, model=None):
     data = json.loads(payload)
     full_math = validate_prepared(data)
+    full_set = published_ruler(data["source"]) if data["dataset"] == "ruler_v1" else full_math
     cases = data["samples"]
     signature = digest(payload)
     a, a_workers, native = load_arm(baseline_paths, signature, cases, {"bf16"})
@@ -192,7 +193,7 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *,
             "model": data["model"], "candidate_mode": b["mode"], "prepared_sha256": signature,
             "complete_prepared_coverage": len(native) == len(cases), "paired_examples": len(native),
             "execution_verified": True,
-            "diagnostic_partial": len(native) != len(cases) or (dataset != "ruler_v1" and not full_math),
+            "diagnostic_partial": len(native) != len(cases) or not full_set,
             "cases_without_history_reads": sum(row["compressed_read_steps"] == 0 for row in candidate.values()),
             "whole_math_test_split": full_math and len(native) == len(cases),
             "grade_timeouts": timeouts, "bootstrap_repeats": repeats, "groups": scores,
