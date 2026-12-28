@@ -1,6 +1,6 @@
 # 从题集到配对判分
 
-[公开逐题结果](turboquant/evidence/README.md)可复算 BF16、InQuant_DCU、TurboQuant 4-bit NC 和 3-bit NC 四种方法的精度。以下命令从原题生成 BF16 和 InQuant_DCU 的回答。质量生成入口另支持 `uniform` 诊断，未提供 TQ4 和 TQ3 的完整精度生成流程。[`run_32k.py`](turboquant/run_32k.py)用于定长计时。
+本页以同一份输入分别生成 BF16、InQuant_DCU、TurboQuant 4-bit NC（TQ4）和 3-bit NC（TQ3）的回答，再将后三种方法逐一与 BF16 配对判分。只需核对[公开逐题结果](turboquant/evidence/README.md)或重测 32K 耗时时，见[完整复现指南](REPRODUCE.md)。
 
 ## 环境与输入
 
@@ -43,13 +43,17 @@ cpu="$PWD/.venv-quality/bin/python"
 35dc41080a3680858b27fa7e0533d2d547825316fc5dafe5d316f4ccc5a06132  math500.jsonl
 SUMS
 )
+length=()
+if [[ "$name" == Qwen2.5-7B-Instruct ]]; then length=(--max-model-len 32768); fi
 for task in gsm8k math500; do
   "$cpu" "$checks/prepare_quality.py" --dataset "$task" --data "$work/$task.jsonl" \
-    --model "$model" --output "$work/$task.json"
+    --model "$model" "${length[@]}" --output "$work/$task.json"
 done
 ```
 
-全量分别为 1,319 和 500 题。先试跑三题时，给准备命令加 `--limit 3`，另存为 `gsm8k-3.json`，下文设置 `task=gsm8k-3`。此时配对报告的 `diagnostic_partial` 为真。
+GSM8K 共 1,319 题，MATH-500 共 500 题。Qwen2.5-7B-Instruct 的上下文上限设为 32,768，其他模型默认 4,096。两套数学题每题最多生成 2,048 个 token。准备脚本自动关闭 Qwen3 的思考模式。
+
+先试跑 GSM8K 三题时，给该任务的准备命令加 `--limit 3`，将输出改为 `"$work/gsm8k-3.json"`，下文设置 `task=gsm8k-3`。此时配对报告的 `diagnostic_partial` 为真。
 
 ## RULER
 
@@ -78,7 +82,7 @@ if [[ "$name" == Qwen3-* ]]; then template=(--non-thinking); fi
 
 ## DCU 校验与生成
 
-在干净的 Git 检出目录执行。将 CPU 生成的 `$task.json` 原样放入 `$work`。在启动前设置 `PLACEMENT`，记录实际节点及所分配物理卡的标识和顺序。按调度环境限制可见设备。两种方法使用相同设备和参数。
+将 CPU 生成的 `$task.json` 原样放入 `$work`。在启动前设置 `PLACEMENT`，记录实际节点及所分配物理卡的标识和顺序。例如，节点名为 `node01` 且只使用物理卡 2 时，设置 `PLACEMENT=node01:2`。该变量只做记录，可见设备仍需按调度环境设置。同一模型、同一任务的四种方法使用相同的设备、TP 和每卡 KV 预算。表中的 V 分组仅适用于 InQuant_DCU。
 
 | 模型 | TP（GSM8K / MATH-500 / RULER） | 每卡 KV 预算（GiB，按同一顺序） | V 分组 |
 | --- | --- | --- | ---: |
@@ -89,16 +93,20 @@ if [[ "$name" == Qwen3-* ]]; then template=(--non-thinking); fi
 | Qwen3-14B | 2 / 2 / 2 | 3 / 3 / 3 | 32 |
 | Qwen3-32B | 2 / 2 / 2 | 5 / 5 / 5 | 64 |
 
-下面先记录提交和源码包摘要，再装包、检查运行环境和模型目录。每次修改源码后重新构建安装。安装前后，计算框架和分词器的版本应保持一致。
+下面从干净的 Git 检出目录记录提交和源码摘要，再装包、检查运行环境和模型目录。若使用下载的源码 ZIP，请从同一份原始 ZIP 解压到空目录，在运行命令前将 `SOURCE_ZIP` 设为该文件的绝对路径。每次修改源码后重新构建安装。安装前后，计算框架和分词器的版本应保持一致。
 
 实测海光镜像在安装项目包之前即有两项依赖声明不匹配。OpenTelemetry OTLP exporter 要求 SDK 兼容 1.45.2，镜像安装 1.40.0。vLLM 要求 apache-tvm-ffi 0.1.10，镜像安装 0.1.11。下例保留两次 `pip check` 输出，只允许已知的镜像差异，并拒绝新增冲突。若镜像有其他冲突，请先核对配套发行包。
 
 ```bash
 set -euo pipefail
-test -z "$(git status --porcelain --untracked-files=normal)"
-git rev-parse HEAD > "$work/commit.txt"
-git archive --format=tar HEAD > "$work/source.tar"
-source_sha=$(sha256sum "$work/source.tar" | cut -d' ' -f1)
+if [[ -n "${SOURCE_ZIP:-}" ]]; then
+  sha256sum "$SOURCE_ZIP" > "$work/source.sha256"
+else
+  test -z "$(git status --porcelain --untracked-files=normal)"
+  git rev-parse HEAD > "$work/commit.txt"
+  git archive --format=tar HEAD | sha256sum > "$work/source.sha256"
+fi
+source_sha=$(cut -d' ' -f1 "$work/source.sha256")
 check_env() {
   local report=$1
   if ! python -m pip check > "$report"; then
@@ -136,7 +144,7 @@ gib=3
 group=64
 run="$work/$task"
 mkdir -p "$run"
-for mode in bf16 InQuant_DCU; do
+for mode in bf16 InQuant_DCU turboquant_4bit_nc turboquant_3bit_nc; do
   python "$checks/run_quality.py" --model "$model" --prepared "$work/$task.json" \
     --mode "$mode" --placement "${PLACEMENT:?set PLACEMENT to the node and assigned devices}" \
     --weights-manifest "$manifest" --source-sha256 "$source_sha" \
@@ -146,16 +154,23 @@ for mode in bf16 InQuant_DCU; do
 done
 ```
 
-切换到 `math500` 或 `ruler` 时按表调整 `tp`、`gib` 和 `group`。同一方法中断后用相同的输入与参数续跑，两个方法各自使用独立的 SQLite 文件。
+切换到 `math500` 或 `ruler` 时，按表调整 `tp`、`gib` 和 `group`，再执行生成循环。同一推理环境中只需安装一次。每种方法独立保存 SQLite 进度。中断后保持输入、设备和参数不变，重复执行即可跳过已核验的连续批次。
+
+四种方法均使用贪心解码，遇到结束符（包括 `<|im_end|>` 和 `<|endoftext|>`）或达到该题生成上限时停止。TQ4 和 TQ3 复用 [32K 实验的海光适配](turboquant/README.md)，在独立进程中加载临时插件目录。脚本自动选择解码分区数，Qwen2.5-32B 的 TQ3 使用 64，其余使用 128。
 
 ## CPU 配对判分
 
-将两份结果 JSON 带回 CPU 环境，保留同一份准备文件，并使用同一模型的分词器。若换了机器，在 CPU 上设置 `cpu`、`task`、`work`、`model` 和 `checks`。
+将四份结果 JSON 带回 CPU 环境，保留同一份准备文件，并使用同一模型的分词器。若换了机器，在 CPU 上重新设置 `cpu`、`task`、`work`、`model` 和 `checks`。
 
 ```bash
-"$cpu" "$checks/compare_quality.py" --model "$model" --prepared "$work/$task.json" \
-  --native "$work/$task/bf16.json" --candidate "$work/$task/InQuant_DCU.json" \
-  --output "$work/$task/paired.json"
+run="$work/$task"
+for mode in InQuant_DCU turboquant_4bit_nc turboquant_3bit_nc; do
+  "$cpu" "$checks/compare_quality.py" --model "$model" --prepared "$work/$task.json" \
+    --native "$run/bf16.json" --candidate "$run/$mode.json" \
+    --output "$run/paired-$mode.json"
+done
 ```
 
-按[评分规则](DCU_DELIVERY_SUMMARY.md#精度评测)核对 `grading`、`grading_module_sha256`、`execution_verified`、`request_identity_verified` 和 `diagnostic_partial`。完整评测应有全部题目、执行和响应归属核验通过、无诊断标记。复算公开表格及自动验收使用[首页的三条复算命令](../../../README.md#复现评测与复算数据)，其中 `recompute_delivery.py --check` 会同时检查主组、核心组及 72B。
+每个任务生成三份配对报告。InQuant_DCU 的 `candidate_mode` 为 `fused`，TQ4 和 TQ3 分别为 `turboquant_4bit_nc`、`turboquant_3bit_nc`。按[评分规则](DCU_DELIVERY_SUMMARY.md#精度评测)核对 `grading` 与 `grading_module_sha256`。完整评测要求 `execution_verified` 和 `request_identity_verified` 均为真，`diagnostic_partial` 为假。各任务的题数和得分字段见[读取配对结果](REPRODUCE.md#从原题生成回答并判分)。
+
+复算公开表格及自动验收使用[首页的三条复算命令](../../../README.md#复现评测与复算数据)，其中 `recompute_delivery.py --check` 会同时检查主组、核心组及 72B。

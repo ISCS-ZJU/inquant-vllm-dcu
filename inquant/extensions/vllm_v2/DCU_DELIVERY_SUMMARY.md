@@ -6,7 +6,7 @@
 
 ## 精度评测
 
-[精度复现步骤](QUALITY.md)列出原始题集地址、校验值、分环境安装方法和 BF16 与 InQuant_DCU 配对命令。
+[精度复现步骤](QUALITY.md)列出原始题集地址、校验值、分环境安装方法，以及 InQuant_DCU、TurboQuant 4-bit NC 和 3-bit NC 分别与 BF16 配对的命令。
 
 GSM8K 共 1,319 题，MATH-500 共 500 题，正确率为答对题数除以总题数。MATH-500 使用 `math-verify==0.8.0` 判分。
 
@@ -18,11 +18,14 @@ GSM8K 的四种方法共用[判分规则](../../src/inquant/evaluation.py)（`gs
 
 制备和读入 RULER 时，脚本按上下文长度与任务逐组核对题量。复现表中成绩时，还会按模型系列核对固定清单中的题号、顺序、参考答案、输入摘要和生成上限。若改变任务、上下文长度、题量或种子，配对结果会标记为 `diagnostic_partial=true`，仅供诊断。
 
-复测 BF16 与 InQuant_DCU 的精度时，Qwen2.5-7B 用 TP1，Qwen2.5-72B 用 TP4。Qwen3-8B 在 GSM8K 用 TP2，在 MATH-500 与 RULER 用 TP1。其余模型用 TP2。TP 指张量并行度。
+四种方法的精度评测使用相同的张量并行度（TP）。Qwen2.5-7B 用 TP1，Qwen2.5-72B 用 TP4。Qwen3-8B 在 GSM8K 用 TP2，在 MATH-500 与 RULER 用 TP1。其余模型用 TP2。
 
-[精度评测脚本](scripts/run_quality.py)每批最多处理 64 题。脚本在提交前保存输入 token 的独立副本并核对摘要，在接收回答时核对引擎返回的请求编号和完整输入 token。任一项不符，当前批次会回滚。每题结束时，Worker 检查各压缩层的有效长度、封页数和执行计数是否一致。每批写入 SQLite 前，脚本逐卡核对可用页数，并检查各压缩层的末态是否对应最后一题、峰值是否覆盖本批最长请求。每题的 KV 长度为输入和输出 token 数之和减 1，InQuant_DCU 的零号页不计入可用页数。续跑和离线配对时，脚本会重新核对批次记录中每道题的请求编号和返回输入摘要。续跑只跳过验证通过的连续批次。
+[精度评测脚本](scripts/run_quality.py)每批最多处理 64 题。提交前，脚本保存输入 token 的独立副本并核对摘要。收到回答后，脚本核对请求编号和完整输入 token。任一项不符，当前批次会回滚。续跑和离线配对时，脚本会重新核对每道题的请求编号和返回输入摘要。续跑只跳过验证通过的连续批次。
 
-复测时请为每种方法使用独立的分片路径。缺少响应归属记录的分片不能用于续跑。仅当两组分片都完全缺少这两项记录时，可在配对命令中加 `--allow-unbound` 做诊断复算。此时 `execution_verified` 与 `request_identity_verified` 均为 `false`，`diagnostic_partial` 为 `true`。若已有压缩分片缺少 Worker 实际使用的解码分块、借槽后端或直接写页设置，请保留原件，用新的分片路径重新评测。
+- **InQuant_DCU** 每题结束时核对各压缩层的有效长度、封页数和执行计数。每批写入 SQLite 前，脚本逐卡核对可用页数，并检查各压缩层的末态是否对应最后一题、峰值是否覆盖本批最长请求。每题的 KV 长度为输入和输出 token 数之和减 1，零号页不计入可用页数。
+- **TurboQuant** 逐卡核对缓存布局、位宽、预留池和解码分区数。发生解码时还核对实际启动参数。InQuant_DCU 的封页和历史页读取计数不适用于 TurboQuant，逐题的 `compressed_read_steps` 和配对结果中的 `cases_without_history_reads` 均为 `null`。
+
+复测时请为每种方法使用独立的分片路径。缺少响应归属记录的分片不能用于续跑。TurboQuant 配对必须具备完整的响应归属记录。对 InQuant_DCU 或 `uniform`，仅当两组分片都完全缺少这两项记录时，可在配对命令中加 `--allow-unbound` 做诊断复算。此时 `execution_verified` 与 `request_identity_verified` 均为 `false`，`diagnostic_partial` 为 `true`。若已有 InQuant_DCU 分片缺少 Worker 实际使用的解码分块、借槽后端或直接写页设置，请保留原件，用新的分片路径重新评测。
 
 [配对脚本](scripts/compare_quality.py)用评测时的分词器重建输入和回答，按输出 token 还原的文本评分。保存的回答必须与还原结果一致。只有当输出达到长度上限时，才允许保存的文本缺少末尾的 UTF-8 替换字符（U+FFFD）及其前的一个可选空格。
 

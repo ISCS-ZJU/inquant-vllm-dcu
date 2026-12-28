@@ -13,6 +13,8 @@ InQuant_DCU 通过海光插件接入 vLLM Model Runner V2，在海光 BW gfx936 
 
 单卡试跑需要一张海光 BW（gfx936）和 [Qwen2.5-7B-Instruct 权重](inquant/MODELS.md)。只想[复算公开结果](#复现评测与复算数据)时，用 Python 3.10 或更高版本即可。
 
+要从原题生成回答、重测 32K 耗时和 KV 占用，请看[完整复现指南](inquant/extensions/vllm_v2/REPRODUCE.md)。
+
 **安装插件**
 
 在配好驱动、DTK、PyTorch、Triton、OpenDAS vLLM 和海光插件的环境中，从仓库根目录执行以下命令。实测使用 [DTK 26.10 和 OpenDAS vLLM 0.28.1](inquant/extensions/vllm_v2/runtime-lock.json)。
@@ -96,7 +98,7 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py \
 
 [实验设置与指标说明](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md)列出各项测试的输入、对照方法及统计范围。
 
-- **精度评测**按[题集准备、海光生成和配对判分](inquant/extensions/vllm_v2/QUALITY.md)复测 BF16 与 InQuant_DCU。GSM8K 与 MATH-500 使用指定的原始 JSONL，RULER 使用固定任务和种子。四种方法均可从仓库中的逐题结果复算精度。
+- **精度评测**按[题集准备、海光生成和配对判分](inquant/extensions/vllm_v2/QUALITY.md)复测 BF16、InQuant_DCU、TurboQuant 4-bit NC 和 3-bit NC。四种方法共用同一份输入和判分规则。
 - **SnapKV 空间测试**按[同题输入、定长生成与逐层核对](inquant/SNAPKV.md)复现。两道题各输入 32,640 个 token，固定生成 128 个 token。
 - **LongBench** 的[逐题结果](inquant/extensions/vllm_v2/evidence/EVIDENCE.md#longbench)涵盖 Qwen3-8B、Qwen3-14B 和 Qwen3-32B，每款模型各测 16 道 Qasper 和 16 道 MuSiQue 题目。[run_longqa.py](inquant/extensions/vllm_v2/scripts/run_longqa.py) 的 `prepare` 和 `summary` 用于独立的 NarrativeQA 与 Qasper 测试。
 

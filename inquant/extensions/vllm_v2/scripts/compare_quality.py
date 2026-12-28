@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from inquant import benchmarks, evaluation
 
 from prepare_quality import digest, published_ruler, quality_tokenizer, validate_prepared
-from run_quality import checked_prediction, placement, quality_settings, record_matches, verified_prefix
+from run_quality import TURBOQUANT_MODES, checked_prediction, placement, quality_settings, record_matches, verified_prefix
 from run_validation import write_result
 
 
@@ -66,6 +66,8 @@ def checked_shard(shard, prepared_sha, cases, modes, *, allow_unbound=False):
     # This flag is part of the comparison protocol, so it must match across
     # all shards and both arms.
     unbound = allow_unbound and not any("request_id" in row or "response_prompt_sha256" in row for row in selected)
+    if cfg["mode"] in TURBOQUANT_MODES and unbound:
+        raise ValueError("TurboQuant quality runs require response identities")
     cfg["request_identity_verified"] = not unbound
     args = SimpleNamespace(**cfg, start=start, stop=stop)
     quality_settings(args)
@@ -180,7 +182,7 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *,
     cases = data["samples"]
     signature = digest(payload)
     a, a_workers, native = load_arm(baseline_paths, signature, cases, {"bf16"}, allow_unbound=allow_unbound)
-    b, b_workers, candidate = load_arm(candidate_paths, signature, cases, {"uniform", "fused"},
+    b, b_workers, candidate = load_arm(candidate_paths, signature, cases, {"uniform", "fused", *TURBOQUANT_MODES},
                                        allow_unbound=allow_unbound)
     if ({key: value for key, value in a.items() if key not in ("mode", "value_group_size")}
             != {key: value for key, value in b.items() if key not in ("mode", "value_group_size")}
@@ -223,7 +225,8 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *,
             "complete_prepared_coverage": len(native) == len(cases), "paired_examples": len(native),
             "execution_verified": bound, "request_identity_verified": bound,
             "diagnostic_partial": not bound or len(native) != len(cases) or not full_set,
-            "cases_without_history_reads": sum(row["compressed_read_steps"] == 0 for row in candidate.values()),
+            "cases_without_history_reads": (None if b["mode"] in TURBOQUANT_MODES else
+                                            sum(row["compressed_read_steps"] == 0 for row in candidate.values())),
             "whole_math_test_split": full_math and len(native) == len(cases),
             "grade_timeouts": timeouts, "bootstrap_repeats": repeats, "groups": scores,
             "native_protocol": a, "candidate_protocol": b, "paired_results": comparisons}

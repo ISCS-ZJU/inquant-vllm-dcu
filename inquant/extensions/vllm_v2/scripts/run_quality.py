@@ -4,11 +4,13 @@ import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import sys
 from time import perf_counter
 from uuid import uuid4
 
 from inquant.evaluation import fingerprint
 
+from compare_validation import TURBOQUANT_MODES
 from prepare_quality import digest, quality_tokenizer, validate_prepared
 from run_validation import (add_mode_argument, configure_runtime, create_engine, method_label, passkey_stops,
                             require_mapped_tokens, runtime_versions, start_counters, tensor_parallel_shape,
@@ -144,7 +146,10 @@ async def generate(engine, args, case, slot, previous):
            "generation_wall_s": elapsed, "compressed_read_steps": 0}
     if not record_matches(row, case, slot):
         raise RuntimeError(f"Invalid generation result: {case['id']}")
-    if args.mode != "bf16":
+    if args.mode in TURBOQUANT_MODES:
+        # TurboQuant has no InQuant sealed-page counters.
+        row["compressed_read_steps"] = None
+    elif args.mode != "bf16":
         usage = await engine.collective_rpc("inquant_v2_request_stats")
         row["compressed_read_steps"] = checked_usage(previous, usage, prompt, len(output), args.block_size)
         row["sealed_pages_by_rank"] = [state["sealed_pages"] for state in usage]
@@ -158,7 +163,7 @@ def quality_settings(args):
     args.donor_policy = "min_error"
     args.borrow_pairs = "adaptive" if args.mode == "fused" else 16
     args.value_backend = args.adaptive_k_writer = args.donor = "triton" if args.mode == "fused" else "torch"
-    args.seal_batch_pages = None if args.mode == "bf16" else 128
+    args.seal_batch_pages = 128 if args.mode in ("fused", "uniform") else None
 
 
 def placement(reports):
@@ -172,7 +177,7 @@ def batch_digest(header, batch, records):
     return digest(json.dumps([header, evidence, records], sort_keys=True, allow_nan=False).encode())
 
 
-def validate_batch(args, shape, batch, rows, *, require_identity=True):
+def validate_batch(args, shape, batch, rows, *, require_identity=True, header=None):
     tp, block = args.tensor_parallel_size, args.block_size
     ranks, reports = batch["ranks"], batch["cache_by_rank"]
     if len(reports) != tp:
@@ -187,7 +192,8 @@ def validate_batch(args, shape, batch, rows, *, require_identity=True):
 
     # A short request may complete with no history reads, or even no decode.
     # Still check allocations, layer counts and every request that did execute.
-    packed = args.mode != "bf16"
+    tq = args.mode in TURBOQUANT_MODES
+    packed = args.mode in ("fused", "uniform")
     decodes = sum(row["output_tokens"] - 1 for row in rows)
     lengths = [row["input_tokens"] + row["output_tokens"] - 1 for row in rows]
     longest = max(lengths)
@@ -197,6 +203,12 @@ def validate_batch(args, shape, batch, rows, *, require_identity=True):
         if require_identity and (row.get("request_id") != request_id(slot)
                                  or row.get("response_prompt_sha256") != row["prompt_sha256"]):
             raise ValueError(f"Missing or inconsistent quality response identity at slot {slot}")
+        if tq:
+            if (not require_identity or not isinstance(row["prediction"], str)
+                    or row["compressed_read_steps"] is not None or "sealed_pages_by_rank" in row
+                    or length > header["max_model_len"]):
+                raise ValueError(f"Invalid TurboQuant quality evidence at slot {slot}")
+            continue
         prompt, output = row["input_tokens"], row["output_tokens"]
         pages = length // block
         steps = read_steps(prompt, output, block) if packed else 0
@@ -205,6 +217,13 @@ def validate_batch(args, shape, batch, rows, *, require_identity=True):
                 or packed and row["sealed_pages_by_rank"] != [pages] * tp):
             raise ValueError(f"Invalid prediction or cache usage at slot {row['slot']}")
         sealed += pages
+    if tq:
+        from quality_turboquant import validate_workers
+
+        if batch["start_counters"] != [] or header["mode"] != args.mode:
+            raise ValueError("Incompatible TurboQuant execution batch")
+        validate_workers(header, shape, reports, decoded=bool(decodes))
+        return
     validate_rank_caches(reports, args, shape, check_execution=bool(decodes and sealed))
     starts = batch["start_counters"]
     if len(starts) != (tp if packed else 0):
@@ -254,7 +273,7 @@ def verified_prefix(args, header, shape, batches, records, *, require_identity=T
         rows = [records[i] for i in range(start, stop)]
         if batch["sha256"] != batch_digest(header, batch, rows):
             raise ValueError("Execution receipt does not match this shard")
-        validate_batch(args, shape, batch, rows, require_identity=require_identity)
+        validate_batch(args, shape, batch, rows, require_identity=require_identity, header=header)
         slot = stop
     return slot
 
@@ -280,17 +299,28 @@ async def run(args, data, db, existing, receipt_key, decoding):
 
 async def run_pending(args, data, db, header, shape, batches, first, receipt_key, saved, decoding):
     tp = args.tensor_parallel_size
-    extension = "check_tensor_parallel.TensorParallelReporter" if tp > 1 else None
-    engine = create_engine(args, data["max_model_len"], tensor_parallel_size=tp, worker_extension=extension)
+    tq = args.mode in TURBOQUANT_MODES
+    if tq:
+        import quality_turboquant
+
+        engine = quality_turboquant.create_engine(args, header, shape)
+    else:
+        extension = "check_tensor_parallel.TensorParallelReporter" if tp > 1 else None
+        engine = create_engine(args, data["max_model_len"], tensor_parallel_size=tp, worker_extension=extension)
     try:
         ranks = await engine.collective_rpc("inquant_tp_rank_probe") if tp > 1 else []
         if tp > 1:
             validate_rank_probes(ranks, tp)
         before = await engine.collective_rpc("inquant_v2_report")
-        validate_rank_caches(before, args, shape, check_execution=False)
+        if tq:
+            quality_turboquant.validate_workers(header, shape, before, decoded=False)
+        else:
+            validate_rank_caches(before, args, shape, check_execution=False)
         if batches and (ranks != batches[0]["ranks"] or placement(before) != placement(batches[0]["cache_by_rank"])):
             raise ValueError("Worker or cache allocation changed on resume")
-        previous = await engine.collective_rpc("inquant_v2_request_stats") if args.mode != "bf16" else None
+        previous = None
+        if args.mode in ("fused", "uniform"):
+            previous = await engine.collective_rpc("inquant_v2_request_stats")
         for start in range(first, args.stop, BATCH_SIZE):
             stop = min(start + BATCH_SIZE, args.stop)
             counters = start_counters(before, args.mode)
@@ -313,7 +343,7 @@ async def run_pending(args, data, db, header, shape, batches, first, receipt_key
                 reports = await engine.collective_rpc("inquant_v2_report")
                 batch = {"id": uuid4().hex, "slice": [start, stop], "rank_shape": list(shape), "ranks": ranks,
                          "start_counters": counters, "cache_by_rank": reports}
-                validate_batch(args, shape, batch, rows)
+                validate_batch(args, shape, batch, rows, header=header)
                 if placement(reports) != placement(before):
                     raise RuntimeError("Worker placement changed during execution")
                 batch["sha256"] = batch_digest(header, batch, rows)
@@ -331,7 +361,7 @@ def main():
     cli.add_argument("--prepared", type=Path, required=True)
     cli.add_argument("--weights-manifest", type=Path, required=True,
                      help="The launcher's independently verified checksum inventory")
-    add_mode_argument(cli, ("bf16", "uniform", "fused"), required=True)
+    add_mode_argument(cli, ("bf16", "uniform", "fused", *TURBOQUANT_MODES), required=True)
     cli.add_argument("--placement", required=True, help="Audited node and physical device identities for this arm")
     cli.add_argument("--source-sha256", required=True, help="Hash of the source package verified by the launcher")
     cli.add_argument("--kv-cache-memory-bytes", type=int, required=True)
@@ -342,6 +372,11 @@ def main():
     cli.add_argument("--shard", type=Path, required=True)
     cli.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
+    if args.mode in TURBOQUANT_MODES:
+        from quality_turboquant import launch
+
+        if launch(args.mode, sys.argv[1:]):
+            return
     payload = args.prepared.read_bytes()
     data = json.loads(payload)
     validate_prepared(data)
