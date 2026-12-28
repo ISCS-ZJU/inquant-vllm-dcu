@@ -1,6 +1,6 @@
 # DCU 实验数据与复算
 
-[实验设置与指标](../DCU_DELIVERY_SUMMARY.md) · [TurboQuant 实验明细](../turboquant/evidence/README.md) · [六款模型结果总表](../../../../README.md#实验结果)
+[实验设置与指标](../DCU_DELIVERY_SUMMARY.md) · [四种方法的实验明细](../turboquant/evidence/README.md) · [首页结果表](../../../../README.md#实验结果)
 
 ## 复算配对结果
 

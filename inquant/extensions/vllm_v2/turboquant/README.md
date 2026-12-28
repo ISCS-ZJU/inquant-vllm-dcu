@@ -9,7 +9,7 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B --round
 python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen2.5-72B-Instruct --dry-run
 ```
 
-`--dry-run` 只需 Python 标准库。命令先检查 [runtime.json](runtime.json) 是否列全 15 个必需模块和 6 份基准脚本，并核对这 6 份脚本的 SHA-256，再将运行计划以 JSON 输出到终端，不加载模型、不检查 DCU，也不创建输出目录。查看 `jobs` 时，TQ4 和 TQ3 的 `--mode bf16` 用于初始化通用计时参数。[arm.py](arm.py) 在创建引擎前通过 `kv_cache_dtype` 指定实际的 KV 缓存格式，并设置解码分区数。四种方法的模型权重和计算类型均为 BF16。
+`--dry-run` 只需 Python 标准库。命令先检查 `runtime.json` 是否列全 15 个必需模块和 6 份基准脚本，并核对这 6 份脚本的 SHA-256，再将运行计划以 JSON 输出到终端，不加载模型、不检查 DCU，也不创建输出目录。查看 `jobs` 时，TQ4 和 TQ3 的 `--mode bf16` 用于初始化通用计时参数。[arm.py](arm.py) 在创建引擎前通过 `kv_cache_dtype` 指定实际的 KV 缓存格式，并设置解码分区数。四种方法的模型权重和计算类型均为 BF16。
 
 ## 在海光 DCU 上运行
 
@@ -63,9 +63,9 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B \
 
 ## 读取本地运行结果
 
-- `plan.json` 记录本次模型、参数、计划顺序和检查点清单摘要。计划、各方法的结果和 `summary.json` 使用同一 `benchmark_sha256` 标识四路基准程序与设置。该摘要按 [runtime.json](runtime.json) 的完整内容计算，键名排序并去掉 JSON 分隔符旁的空格。每份结果另用 `build_sha256` 标识 `run_validation.py`、已安装的 InQuant 模块、模型配置和分词器。
+- `plan.json` 记录本次模型、参数、计划顺序和检查点清单摘要。计划、各方法的结果和 `summary.json` 使用同一 `benchmark_sha256` 标识四路基准程序与设置。该摘要按 `runtime.json` 的完整内容计算，键名排序并去掉 JSON 分隔符旁的空格。每份结果另用 `build_sha256` 标识 `run_validation.py`、已安装的 InQuant 模块、模型配置和分词器。
 - 每轮每种方法在指定输出目录中生成一份日志和一份 JSON，例如 `h1-iq.log` 和 `h1-iq.json`。JSON 包括预热与计时请求、输入摘要、输出 token、逐个 token 的返回时间、Worker 报告和各卡显存分配记录。
-- 主进程核对每份 JSON 与日志中记录的 SHA-256、运行环境、构建信息和判答规则。它会用指定的检查点重建输入，按 [runtime.json](runtime.json) 中的摘要逐题核验，并检查 Qwen3 实际使用的对话模板。每个输出 token ID 都须有对应词条。口令取首个结束符之前的文本重新判定。
+- 主进程核对每份 JSON 与日志中记录的 SHA-256、运行环境、构建信息和判答规则。它会用指定的检查点重建输入，按 `runtime.json` 中的摘要逐题核验，并检查 Qwen3 实际使用的对话模板。每个输出 token ID 都须有对应词条。口令取首个结束符之前的文本重新判定。
 - 主进程按计划核对轮次、方法顺序、输出路径和预热时的内核启动记录。同一次运行中，每条预热和正式请求的 128 个到达时间戳组成一条序列。主进程跨方法、跨轮次逐条查重，发现整条序列完全相同时，报告两次请求的位置并停止汇总。相同的输出或相近的耗时可以通过检查。InQuant_DCU 的每卡每层在 2 次预热和 5 次计时中应累计新增 7 次预填充和 889 次解码。
 - 多卡运行时，主进程逐卡核对通信探针、设备分配、归约结果和本地 KV 头数。主进程按每层的实际布局与写入长度重算有效 KV 占用，再逐块核对存储所含的层、各层的局部偏移和步长，以及页数、页宽和对齐填充对应的分配大小。不同存储可以使用相同的局部偏移。每卡预留字节数按实际分配合计。InQuant_DCU 的零号页不可用于存放请求数据。逐卡分配峰值须不低于请求开始和结束时的分配量，且等于开始时的分配量加上本次峰值增量。
 - `summary.json` 在所选轮次全部通过检查后生成。检查项还包括同一方法对重复输入的输出是否一致、每次请求是否依次返回 128 个 token、时间戳是否严格递增，以及吞吐量是否与输出长度和实测耗时一致。若命令返回非零状态，可查看本次输出目录中的日志。
@@ -81,4 +81,4 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen3-8B \
 | `pool_reserved_bytes_per_rank` | 每卡实际预留的 KV 池大小（字节），可能低于预算 |
 | `peak_allocated_bytes_per_rank` | 每卡在 5 次计时请求中的最大显存分配量（字节），包括模型和缓存池 |
 
-`comparisons.tq4.latency_change_pct` 按轮记录 `(InQuant_DCU 中位耗时 / TQ4 中位耗时 − 1) × 100%`，负值表示 InQuant_DCU 更快。`mean_change_pct` 是所选轮次的等权平均值。TQ3 的计算方法相同。[六款模型的实测数据与复算方法](evidence/README.md)
+`comparisons.tq4.latency_change_pct` 按轮记录 `(InQuant_DCU 中位耗时 / TQ4 中位耗时 − 1) × 100%`，负值表示 InQuant_DCU 更快。`mean_change_pct` 是所选轮次的等权平均值。TQ3 的计算方法相同。[四种方法的实验明细](evidence/README.md)

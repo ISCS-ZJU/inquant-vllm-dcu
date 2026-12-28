@@ -1,18 +1,18 @@
 # 海光 DCU 实验设置与指标
 
-[六款模型结果总表](../../../README.md#实验结果) · [各方法的精度、KV 占用与端到端耗时](turboquant/evidence/README.md) · [BF16 配对数据与 LongBench](evidence/EVIDENCE.md)
+[首页结果表](../../../README.md#实验结果) · [四种方法的实验明细](turboquant/evidence/README.md) · [BF16 配对与 LongBench](evidence/EVIDENCE.md)
 
-六款模型均在海光 BW gfx936 上测试。结果表省略 Qwen2.5 模型名的 `-Instruct` 后缀，运行命令使用完整名称。所有模型的权重均为 BF16，注意力头维度为 128。InQuant_DCU 使用 K4/V2 自适应借槽，Qwen3-14B 的 V 量化组宽为 32 个通道，其余模型为 64 个通道。[运行环境](runtime-lock.json)
+六款模型均在海光 BW gfx936 上测试。结果表省略 Qwen2.5 模型名的 `-Instruct` 后缀，运行命令使用完整名称。所有模型的权重均为 BF16，注意力头维度为 128。InQuant_DCU 使用 K4/V2 自适应借槽，Qwen3-14B 的 V 量化组宽为 32 个通道，其余模型为 64 个通道。[实测环境](runtime-lock.json)
 
 ## 精度评测
 
-[精度复现步骤](QUALITY.md)列出原始题集地址、校验值、分环境安装方法，以及 InQuant_DCU、TurboQuant 4-bit NC 和 3-bit NC 分别与 BF16 配对的命令。
+[精度评测](QUALITY.md)列出原始题集地址、校验值、分环境安装方法，以及 InQuant_DCU、TurboQuant 4-bit NC 和 3-bit NC 分别与 BF16 配对的命令。
 
 GSM8K 共 1,319 题，MATH-500 共 500 题，正确率为答对题数除以总题数。MATH-500 使用 `math-verify==0.8.0` 判分。
 
 GSM8K 的四种方法共用[判分规则](../../src/inquant/evaluation.py)（`gsm8k-boxed-v4`）。标准答案取 `####` 后的数值。模型回答有多个 `\boxed{...}` 时，取最后一个答案框。Markdown 步骤标题不影响答案框的提取。最后一个框残缺、含多个数值或输出因达到长度上限而截断时，该题计 0 分。
 
-没有答案框时，可接受单独的数值、末行的 `#### 数值`，或在回答结尾用 `Answer:`、`The answer is` 等标记明确给出的数值。支持小数、千分位、LaTeX 分数、美元和欧元前缀、百分号以及常见的 LaTeX 单位标记。整数的千分位还可写作 `118{,}000` 或 `14,\!400`。首组为一到三位，其后每组须为三位，同一数值内不能混用分隔符。判分时直接比较数值，不做单位换算。末尾可以附一个 `\text{...}` 或 `\mathrm{...}` 单位标签，单位须在[允许列表](../../src/inquant/evaluation.py)内。数值与标签之间可以紧连，也可以使用空格、LaTeX 显式空格或薄空格。例如 `2\ \text{hours}` 按 2 判分，附有否定、备选答案或运算说明的标签不计分。
+没有答案框时，可接受单独的数值、末行的 `#### 数值`，或在回答结尾用 `Answer:`、`The answer is` 等标记明确给出的数值。支持小数、千分位、LaTeX 分数、美元和欧元前缀、百分号以及常见的 LaTeX 单位标记。整数的千分位还可写作 `118{,}000` 或 `14,\!400`。首组为一到三位，其后每组须为三位，同一数值内不能混用分隔符。判分时直接比较数值，不做单位换算。末尾可以附一个 `\text{...}` 或 `\mathrm{...}` 单位标签，单位须在判分规则的允许列表内。数值与标签之间可以紧连，也可以使用空格、LaTeX 显式空格或薄空格。例如 `2\ \text{hours}` 按 2 判分，附有否定、备选答案或运算说明的标签不计分。
 
 32K RULER 使用随机种子 743 生成多键检索（NIAH，`niah_multikey_1`）和变量追踪（VT，`vt`）两项任务，每项 500 题。先计算每题命中参考答案的比例，再对每项任务取平均。表中 32K RULER 得分为两项任务的等权平均。各方法的分项成绩见[精度明细](turboquant/evidence/README.md#六款模型精度对比)。
 
@@ -59,7 +59,7 @@ GSM8K 和 MATH-500 分别按官方测试集的 1,319 题和 500 题核对题目�
 对同一模型，在请求结束时汇总各卡有效 KV 字节数。InQuant_DCU 统计压缩 K/V、页元数据和保留的 BF16 K/V。这里仅统计请求实际使用的缓存，不包含空闲缓存池、模型权重或临时工作区。
 
 - **BF16 与 TurboQuant** 使用与 InQuant_DCU 相同的 vLLM 推理环境。每种方法的有效 KV 占用按每卡字节数乘以张量并行度计算。
-- **[SnapKV](https://arxiv.org/abs/2404.14469)** 在 Transformers 4.53.3 上使用 KVPress 0.2.0 的 `SnapKVPress`。每款模型分别用 SnapKV 和 InQuant_DCU 处理同一组两条请求，输出长度固定为 128 个 token。SnapKV 根据末尾观察窗口的注意力分数保留 50% 的预填充 token，解码时追加缓存，按最终 K/V 张量的实际字节数统计。[SnapKV 测试脚本](../../scripts/run_eval.py)
+- **SnapKV** 在 Transformers 4.53.3 上使用 KVPress 0.2.0 的 `SnapKVPress`。每款模型分别用 SnapKV 和 InQuant_DCU 处理同一组两条请求，输出长度固定为 128 个 token。SnapKV 根据末尾观察窗口的注意力分数保留 50% 的预填充 token，解码时追加缓存，按最终 K/V 张量的实际字节数统计。[SnapKV 论文](https://arxiv.org/abs/2404.14469) · [SnapKV 测试脚本](../../scripts/run_eval.py)
 
 节省比例为 `(1 − InQuant_DCU 有效 KV 字节数 / 对照方法有效 KV 字节数) × 100%`。正值越大，节省的空间越多。[各方法的 KV 占用与计算示例](turboquant/evidence/README.md#32k-kv-占用)
 

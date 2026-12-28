@@ -10,7 +10,7 @@
 
 ## 复算公开结果
 
-以下命令分别核对 BF16 配对结果与 SnapKV 节省比例、四种方法的逐题得分与文档表格、四轮计时与有效 KV 字节数。它们读取仓库中的数据，不加载模型，也不重新判题。
+以下命令依次复算 BF16 配对结果与 SnapKV 节省比例，核对四种方法的逐题得分与文档表格，检查有效 KV 字节数并输出四轮耗时明细。它们读取仓库中的数据，不加载模型，也不重新判题。
 
 ```bash
 ext=inquant/extensions/vllm_v2
@@ -19,7 +19,7 @@ python -B "$ext/turboquant/evidence/verify_quality.py" --check-tables
 python -B "$ext/turboquant/evidence/verify.py" --details
 ```
 
-三条命令均应正常退出。每款模型、每种方法有 2,819 条逐题得分，六款模型共 480 条正式计时请求。[首页结果表](../../../README.md#实验结果)中的 TurboQuant 采用 4-bit NC（TQ4）。[逐项对照表](turboquant/evidence/README.md)还列出 3-bit NC（TQ3）、RULER 分项和每轮耗时变化。
+三条命令均应正常退出。每款模型、每种方法有 2,819 条逐题得分，六款模型共 480 条正式计时请求。[首页结果表](../../../README.md#实验结果)中的 TurboQuant 采用 4-bit NC（TQ4）。[四种方法的实验明细](turboquant/evidence/README.md)还列出 3-bit NC（TQ3）、RULER 分项和每轮耗时变化。
 
 ## 重新测量前的准备
 
@@ -53,19 +53,21 @@ ext="$PWD/inquant/extensions/vllm_v2"
 | 用途 | 安装与检查 |
 | --- | --- |
 | 准备题目和判分 | [CPU 环境](QUALITY.md#环境与输入)，使用 Python 3.12、Transformers 4.53.3 和 math-verify 0.8.0。RULER 另装 `benchmarks` 依赖。 |
-| 生成回答和四路计时 | 海光 BW gfx936，使用[配套推理环境](runtime-lock.json)和 Transformers 5.23.0。精度评测按 [DCU 校验与生成](QUALITY.md#dcu-校验与生成)安装两个本地包并核对源码。仅测 32K 时也可按[快速开始](../../../README.md#快速开始)安装。 |
-| SnapKV 空间测试 | [独立的海光 PyTorch 环境](../../SNAPKV.md)，使用 Transformers 4.53.3 和 KVPress 0.2.0。 |
+| 生成回答和四路计时 | 海光 BW gfx936，使用[实测环境](runtime-lock.json)和 Transformers 5.23.0。精度评测按 [DCU 校验与生成](QUALITY.md#dcu-校验与生成)安装两个本地包并核对源码。仅测 32K 时也可按[快速开始](../../../README.md#快速开始)安装。 |
+| SnapKV 空间测试 | [独立的海光 PyTorch 环境](../../SNAPKV.md#准备环境和模型)，使用 Transformers 4.53.3 和 KVPress 0.2.0。 |
 
-请保留 vLLM 环境中的海光配套依赖。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，两者应包含相同的卡并保持相同顺序。按精度指南启动前需核验源码和权重，32K 四路脚本会自动预检。部署排错见[专项检查](CHECKS.md)。
+请保留 vLLM 环境中的海光配套依赖。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，两者应包含相同的卡并保持相同顺序。按精度指南启动前需核验源码和权重，32K 四路脚本会自动预检。部署排错见[专项检查与回归测试](CHECKS.md)。
 
 ## 从原题生成回答并判分
 
-按[精度评测命令](QUALITY.md)使用同一 Git 提交或同一份源码 ZIP 准备 CPU 和 DCU 环境。默认工作目录为 `work="$PWD/outputs/quality/$name"`。同一模型、同一任务的四种方法共用 `$work/$task.json`，各自保存 SQLite 进度和结果 JSON。跨机器运行时，原样复制准备文件到 DCU，生成后将四份结果 JSON 带回 CPU。
+按[精度评测](QUALITY.md)使用同一 Git 提交或同一份源码 ZIP 准备 CPU 和 DCU 环境。默认工作目录为 `work="$PWD/outputs/quality/$name"`。同一模型、同一任务的四种方法共用 `$work/$task.json`，各自保存 SQLite 进度和结果 JSON。跨机器运行时，原样复制准备文件到 DCU，生成后将四份结果 JSON 带回 CPU。
 
 1. **CPU 准备数学题。** 下载[固定提交中的原始 JSONL](QUALITY.md#gsm8k-和-math-500)，校验 SHA-256。用 `prepare_quality.py` 生成 `gsm8k.json`（1,319 题）和 `math500.json`（500 题）。Qwen2.5-7B-Instruct 显式指定 `--max-model-len 32768`，其他模型沿用默认的 4,096。这个参数设置上下文上限，每题的生成预算保持不变。
 2. **CPU 准备 RULER。** 按 [RULER 命令](QUALITY.md#ruler)使用随机种子 743、上下文预算 32,768，生成 `niah_multikey_1` 和 `vt` 各 500 题。Qwen3 加 `--non-thinking`。保留 JSONL 和清单，再生成 `ruler.json`。
 3. **DCU 生成回答。** 依次设置 `task=gsm8k`、`task=math500`、`task=ruler`，按上表调整 TP、每卡预算和 V 组宽。对同一输入运行 [run_quality.py](scripts/run_quality.py) 的 `bf16`、`InQuant_DCU`、`turboquant_4bit_nc` 和 `turboquant_3bit_nc` 四种模式。精度评测遇到结束符即停。[TurboQuant](turboquant/README.md#海光后端与缓存格式) 在首尾各两层保留 BF16 KV，其余层使用 4-bit 或 3-bit 量化，对 K 启用范数校正（NC）。Qwen2.5-32B 的 TQ3 使用 64 个解码分区，其余使用 128 个。
 4. **CPU 配对判分。** 按[判分命令](QUALITY.md#cpu-配对判分)分别比较 BF16 和三个候选方法。每个任务得到三份 `$work/$task/paired-$mode.json`。完整评测应有 `execution_verified=true`、`request_identity_verified=true`、`diagnostic_partial=false`，且 `paired_examples` 与该任务题数一致。
+
+### 读取配对结果
 
 核对同一任务三份报告的 `prepared_sha256` 与 BF16 分数是否一致。按下表读取 `groups` 中的 `native_score`（BF16）和 `candidate_score`（候选方法），乘以 100 得到百分数。[逐项判分规则](DCU_DELIVERY_SUMMARY.md#精度评测)
 
@@ -93,7 +95,7 @@ python "$ext/turboquant/run_32k.py" --model "$name" --weights "$model" \
 
 对每种方法，将 `summary.json` 中的 `active_kv_bytes_per_rank` 逐卡求和。最后一个生成 token 尚未写入缓存，因此 vLLM 共缓存 32,767 个 token。有效 KV 节省比例为 `(1 − InQuant_DCU 总字节数 / 对照总字节数) × 100%`。预留池字节数和整卡分配峰值另计。
 
-SnapKV 只比较空间。在独立环境中按 [SnapKV 同题测试](../../SNAPKV.md)运行 `87264` 和 `31957` 两题，逐层核对预填充后 16,320 行、结束时 16,447 行。该指南用 `model` 表示模型名、`weights` 表示权重路径。检查命令输出的 `inquant_savings_pct` 使用公开的 InQuant_DCU 字节数。比较本地实测时，分母用 SnapKV 每题的 `snapkv_effective_bytes`，分子用同一模型 `o1`、`o2` 轮的 InQuant_DCU 全卡有效字节数。Qwen3-14B 需将 InQuant_DCU 两卡合计后再与 SnapKV 单卡比较。
+SnapKV 只比较空间。在独立环境中按 [SnapKV 同题测试](../../SNAPKV.md#生成输入运行和核对)运行 `87264` 和 `31957` 两题，逐层核对预填充后 16,320 行、结束时 16,447 行。该指南用 `model` 表示模型名、`weights` 表示权重路径。检查命令输出的 `inquant_savings_pct` 使用公开的 InQuant_DCU 字节数。比较本地实测时，分母用 SnapKV 每题的 `snapkv_effective_bytes`，分子用同一模型 `o1`、`o2` 轮的 InQuant_DCU 全卡有效字节数。Qwen3-14B 需将 InQuant_DCU 两卡合计后再与 SnapKV 单卡比较。
 
 六款模型完成四轮后，在仓库根目录运行下列命令，列出四种方法的全卡有效字节数、KV 节省比例和耗时变化。六模型等权平均使用未舍入数据。
 
@@ -129,7 +131,7 @@ for method, values in changes.items():
 PY
 ```
 
-输出中的 `iq` 代表 InQuant_DCU。将本地结果与[逐项对照表](turboquant/evidence/README.md)比较时，字节数除以 `1024²` 得到 MiB。公开记录对 TQ4 和 TQ3 的六模型耗时变化分别为 −23.10% 和 −24.49%，适用范围为上述定长单请求。
+输出中的 `iq` 代表 InQuant_DCU。将字节数除以 `1024²` 得到 MiB，可与[各方法的 KV 占用](turboquant/evidence/README.md#32k-kv-占用)比较。按公开的[逐轮耗时](turboquant/evidence/README.md#端到端耗时变化)计算，相对 TQ4 和 TQ3 的六模型平均耗时变化分别为 −23.10% 和 −24.49%，适用范围为上述定长单请求。
 
 ## 常见问题
 

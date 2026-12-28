@@ -1,6 +1,6 @@
 # 从题集到配对判分
 
-本页以同一份输入分别生成 BF16、InQuant_DCU、TurboQuant 4-bit NC（TQ4）和 3-bit NC（TQ3）的回答，再将后三种方法逐一与 BF16 配对判分。只需核对[公开逐题结果](turboquant/evidence/README.md)或重测 32K 耗时时，见[完整复现指南](REPRODUCE.md)。
+本页以同一份输入分别生成 BF16、InQuant_DCU、TurboQuant 4-bit NC（TQ4）和 3-bit NC（TQ3）的回答，再将后三种方法逐一与 BF16 配对判分。只需核对[公开精度结果](turboquant/evidence/README.md#六款模型精度对比)或重测 32K 耗时时，见[完整复现指南](REPRODUCE.md)。
 
 ## 环境与输入
 
@@ -17,8 +17,8 @@ mkdir -p "$work"
 ```
 
 - **CPU 准备与判分**使用 Python 3.12、Transformers 4.53.3 和 math-verify 0.8.0。下面的虚拟环境也可运行[单元测试](CHECKS.md#cpu-回归测试)。
-- **DCU 生成**使用[实测运行栈](runtime-lock.json)及镜像中的 Transformers 5.23.0 和 tokenizers 0.23.3。保留海光配套的 torch、Triton、vLLM 和 vLLM HCU 插件。只安装两个本地包，不安装 `test`、`quality`、`benchmarks`、`hf` 或 `press`。
-- **[SnapKV](../../SNAPKV.md)** 使用独立的海光 PyTorch 环境，安装 `inquant[hf,press]`。该环境只做空间对比。
+- **DCU 生成**使用[实测环境](runtime-lock.json)及镜像中的 Transformers 5.23.0 和 tokenizers 0.23.3。保留海光配套的 torch、Triton、vLLM 和 vLLM HCU 插件。只安装两个本地包，不安装 `test`、`quality`、`benchmarks`、`hf` 或 `press`。
+- **[SnapKV 空间测试](../../SNAPKV.md)** 使用独立的海光 PyTorch 环境，安装 `inquant[hf,press]`。
 
 ```bash
 python3.12 -m venv .venv-quality
@@ -156,7 +156,7 @@ done
 
 切换到 `math500` 或 `ruler` 时，按表调整 `tp`、`gib` 和 `group`，再执行生成循环。同一推理环境中只需安装一次。每种方法独立保存 SQLite 进度。中断后保持输入、设备和参数不变，重复执行即可跳过已核验的连续批次。
 
-四种方法均使用贪心解码，遇到结束符（包括 `<|im_end|>` 和 `<|endoftext|>`）或达到该题生成上限时停止。TQ4 和 TQ3 复用 [32K 实验的海光适配](turboquant/README.md)，在独立进程中加载临时插件目录。脚本自动选择解码分区数，Qwen2.5-32B 的 TQ3 使用 64，其余使用 128。
+四种方法均使用贪心解码，遇到结束符（包括 `<|im_end|>` 和 `<|endoftext|>`）或达到该题生成上限时停止。TQ4 和 TQ3 复用 [32K 实验的海光后端与缓存格式](turboquant/README.md#海光后端与缓存格式)，在独立进程中加载临时插件目录。脚本自动选择解码分区数，Qwen2.5-32B 的 TQ3 使用 64，其余使用 128。
 
 ## CPU 配对判分
 
@@ -171,6 +171,6 @@ for mode in InQuant_DCU turboquant_4bit_nc turboquant_3bit_nc; do
 done
 ```
 
-每个任务生成三份配对报告。InQuant_DCU 的 `candidate_mode` 为 `fused`，TQ4 和 TQ3 分别为 `turboquant_4bit_nc`、`turboquant_3bit_nc`。按[评分规则](DCU_DELIVERY_SUMMARY.md#精度评测)核对 `grading` 与 `grading_module_sha256`。完整评测要求 `execution_verified` 和 `request_identity_verified` 均为真，`diagnostic_partial` 为假。各任务的题数和得分字段见[读取配对结果](REPRODUCE.md#从原题生成回答并判分)。
+每个任务生成三份配对报告。InQuant_DCU 的 `candidate_mode` 为 `fused`，TQ4 和 TQ3 分别为 `turboquant_4bit_nc`、`turboquant_3bit_nc`。按[评分规则](DCU_DELIVERY_SUMMARY.md#精度评测)核对 `grading` 与 `grading_module_sha256`。完整评测要求 `execution_verified` 和 `request_identity_verified` 均为真，`diagnostic_partial` 为假。各任务的题数和得分字段见[读取配对结果](REPRODUCE.md#读取配对结果)。
 
 复算公开表格及自动验收使用[首页的三条复算命令](../../../README.md#复现评测与复算数据)，其中 `recompute_delivery.py --check` 会同时检查主组、核心组及 72B。

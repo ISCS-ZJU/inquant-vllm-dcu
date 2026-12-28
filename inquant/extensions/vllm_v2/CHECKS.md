@@ -13,9 +13,9 @@
 
 ## 环境和单卡生成
 
-海光实测环境为 Ubuntu 22.04.5 LTS、Python 3.12.12、DTK 26.10、OpenDAS vLLM 0.28.1、Transformers 5.23.0 和 tokenizers 0.23.3。驱动和计算框架的完整构建号见[运行环境](runtime-lock.json)。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，两者的设备列表及顺序应一致。
+海光实测环境为 Ubuntu 22.04.5 LTS、Python 3.12.12、DTK 26.10、OpenDAS vLLM 0.28.1、Transformers 5.23.0 和 tokenizers 0.23.3。驱动和计算框架的完整构建号见[实测环境](runtime-lock.json)。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，两者的设备列表及顺序应一致。
 
-在仓库根目录使用 Bash，沿用[快速开始](../../../README.md#快速开始)的环境变量。以下单卡示例使用 [Qwen2.5-7B-Instruct](../../MODELS.md)。先设置脚本路径、输出目录和模型目录。
+在仓库根目录使用 Bash，沿用快速开始中的环境变量。以下单卡示例使用 Qwen2.5-7B-Instruct，请先[下载并核验权重](REPRODUCE.md#下载并核验模型)。先设置脚本路径、输出目录和模型目录。
 
 ```bash
 checks=inquant/extensions/vllm_v2/scripts
@@ -58,7 +58,7 @@ python "$checks/check_tensor_parallel.py" --model models/Qwen2.5-32B-Instruct \
 
 ## 组合检查
 
-[组合检查脚本](scripts/run_dcu_audit.py)的 `benchmark` 阶段面向 Qwen2.5-7B-Instruct 单卡，每卡 KV 池为 3 GiB。复现首页的定长 32K 结果请使用 [32K 配对测试](../../../README.md#运行-32k-配对测试)或 [TurboQuant 四路对照](turboquant/README.md)。
+[组合检查脚本](scripts/run_dcu_audit.py)的 `benchmark` 阶段面向 Qwen2.5-7B-Instruct 单卡，每卡 KV 池为 3 GiB。复测首页耗时列请按 [32K 四路计时指南](turboquant/README.md#在海光-dcu-上运行)运行。只比较 BF16 与 InQuant_DCU 时，可用 [32K 两路配对测试](../../../README.md#运行-32k-配对测试)。
 
 ```bash
 python "$checks/run_dcu_audit.py" --phase benchmark --model "$model" --output "$out"

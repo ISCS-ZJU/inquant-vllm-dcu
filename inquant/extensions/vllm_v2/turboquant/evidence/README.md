@@ -2,7 +2,7 @@
 
 在海光 BW gfx936 上，InQuant_DCU 的 32K 单请求端到端耗时相对 TurboQuant 4-bit NC（TQ4）平均降低 **23.10%**，相对 TurboQuant 3-bit NC（TQ3）平均降低 **24.49%**。两项比较使用同一组 InQuant_DCU 计时记录，六款模型等权平均。
 
-[结果总表](../../../../../README.md#实验结果) · [实验设置与指标](../../DCU_DELIVERY_SUMMARY.md) · [运行命令与模型参数](../README.md)
+[首页结果表](../../../../../README.md#实验结果) · [实验设置与指标](../../DCU_DELIVERY_SUMMARY.md) · [32K 四路计时指南](../README.md)
 
 ## 六款模型精度对比
 
@@ -41,7 +41,7 @@ GSM8K 和 MATH-500 分别报告 1,319 题和 500 题的正确率。32K RULER 仅
 
 [BF16 和 InQuant_DCU 的逐题得分](../../evidence/measurements.json)与 [TQ4 和 TQ3 的逐题得分](quality.json)均按各任务的题目顺序排列。`quality.json` 中，GSM8K 和 MATH-500 每题用 0 或 1 表示答错或答对。RULER 每个数字除以 5 得到该题得分。多键检索只有 0 和 5 两种取值，变量追踪可取 0 至 5。
 
-在仓库根目录运行以下命令，可从逐题得分复算四种方法的精度，并核对首页、本页、[交付摘要](../../DCU_DELIVERY_SUMMARY.md)和[实验明细](../../evidence/EVIDENCE.md)中对应的精度、口令命中次数、KV 占用与端到端耗时。复算不需要模型权重，也不会重新生成答案或判题。
+在仓库根目录运行以下命令，可从逐题得分复算四种方法的精度。脚本还会核对首页、本页、实验设置与指标页和 [BF16 配对与 LongBench](../../evidence/EVIDENCE.md) 中的精度、口令命中次数、KV 占用与端到端耗时。复算不需要模型权重，也不会重新生成答案或判题。
 
 ```bash
 python -B inquant/extensions/vllm_v2/turboquant/evidence/verify_quality.py --check-tables
