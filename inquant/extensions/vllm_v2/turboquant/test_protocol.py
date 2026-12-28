@@ -29,20 +29,32 @@ def parse(monkeypatch, args):
     ("OVERVIEW", "76.60%", "76.06%"),
     ("OVERVIEW", "−24.64%", "−2.46%"),
     ("OVERVIEW", "37.33%", "73.33%"),
+    ("OVERVIEW", "BF16 / InQuant_DCU /", "InQuant_DCU / BF16 /"),
+    ("OVERVIEW", "BF16 / SnapKV /", "SnapKV / BF16 /"),
+    ("OVERVIEW", "相对 **BF16** 的耗时平均降低", "相对 **BF16** 的耗时平均增加"),
+    ("OVERVIEW", "3.60% 至 9.12%", "3.60% 至 9.21%"),
     ("SUMMARY", "383 / 384", "383 / 348"),
     ("SUMMARY", "96.60% / 94.92%", "96.60% / 49.92%"),
     ("SUMMARY", "10 / 10", "10 / 1"),
+    ("SUMMARY", "**BF16 / InQuant_DCU**", "**InQuant_DCU / BF16**"),
     ("DETAIL", "92.40%", "92.04%"),
     ("DETAIL", "412.36", "421.36"),
     ("DETAIL", "54.15%", "45.15%"),
     ("DETAIL", "−24.64%", "−2.46%"),
     ("DETAIL", "**−24.49%**", "**−24.94%**"),
     ("DETAIL", "**0.34%**", "**3.40%**"),
+    ("DETAIL", "单位为 MiB", "单位为 GiB"),
+    ("DETAIL", "负值表示 InQuant_DCU 更快", "正值表示 InQuant_DCU 更快"),
+    ("DETAIL", "节省 **37.33%**", "节省 **73.33%**"),
+    ("DETAIL", "7.892992 秒", "7.892992 毫秒"),
     ("EVIDENCE", "+8.31%", "−8.31%"),
     ("EVIDENCE", "5.997", "5.979"),
     ("EVIDENCE", "−7.05%", "+7.05%"),
+    ("EVIDENCE", "30.60 / 33.91", "30.60 / 93.91"),
+    ("EVIDENCE", "21 / 20", "20 / 21"),
+    ("EVIDENCE", "表中耗时单位为秒", "表中耗时单位为毫秒"),
 ])
-def test_release_tables_reject_changed_cells(tmp_path, monkeypatch, document, original, altered):
+def test_release_tables_reject_changed_cells_and_notes(tmp_path, monkeypatch, document, original, altered):
     monkeypatch.syspath_prepend(str(ROOT / "evidence"))
     import verify_quality
 
@@ -52,6 +64,22 @@ def test_release_tables_reject_changed_cells(tmp_path, monkeypatch, document, or
     copy.write_text(text.replace(original, altered, 1), encoding="utf-8")
     monkeypatch.setattr(verify_quality, document, copy)
     with pytest.raises(ValueError, match="changed.md"):
+        verify_quality.check_tables(*verify_quality.compute())
+
+
+@pytest.mark.parametrize("document,other", [("OVERVIEW", "**0.34%**"), ("DETAIL", "**24.49%**")])
+def test_release_means_must_match_their_own_baseline(tmp_path, monkeypatch, document, other):
+    monkeypatch.syspath_prepend(str(ROOT / "evidence"))
+    import verify_quality
+
+    text = getattr(verify_quality, document).read_text(encoding="utf-8")
+    tq4 = "**23.10%**"
+    assert text.count(tq4) == text.count(other) == 1
+    swapped = text.replace(tq4, "PLACEHOLDER").replace(other, tq4).replace("PLACEHOLDER", other)
+    copy = tmp_path / "swapped.md"
+    copy.write_text(swapped, encoding="utf-8")
+    monkeypatch.setattr(verify_quality, document, copy)
+    with pytest.raises(ValueError, match="swapped.md"):
         verify_quality.check_tables(*verify_quality.compute())
 
 

@@ -308,17 +308,106 @@ def test_failed_operator_cannot_hide_behind_zero_exit(tmp_path, monkeypatch, fla
     assert last["failures"] == [dict(check="decode", required=required, error_kind=kind)]
 
 
-@pytest.mark.parametrize("marked", [True, False])
-def test_audit_diagnostic_is_recorded_and_must_be_explicit(tmp_path, monkeypatch, marked):
-    import run_dcu_audit as audit
+@pytest.mark.parametrize("fault", [
+    None, "missing_length", "short_only", "one_repetition", "one_key", "wrong_output",
+    "wrong_model", "build", "mode", "missing_request", "missing_warmup", "swapped_keys", "wrong_digest",
+])
+def test_benchmark_binds_each_report_to_launch(tmp_path, monkeypatch, fault):
+    run_audit_generation(tmp_path, monkeypatch, "bf16", fault)
 
-    data = dict(config=dict(mode="uniform", diagnostic_only=marked), requests=[dict(correct=False)])
-    (tmp_path / "uniform.json").write_text(json.dumps(data))
-    monkeypatch.setattr(audit.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
-    step = audit.Step("uniform", ("unused", "--diagnostic-only"))
-    assert audit.execute([step], tmp_path, {}) == (0 if marked else 1)
-    last = json.loads((tmp_path / "steps.jsonl").read_text().splitlines()[-1])
-    if marked:
-        assert last["diagnostic_only"] and last["passkey_correct"] == 0 and last["passkey_total"] == 1
+
+@pytest.mark.parametrize("fault", [
+    None, "not_marked", "missing_length", "missing_request", "claimed_miss", "claimed_hit", "wrong_answer",
+])
+def test_uniform_diagnostic_verifies_misses_and_coverage(tmp_path, monkeypatch, fault):
+    run_audit_generation(tmp_path, monkeypatch, "uniform", fault)
+
+
+def run_audit_generation(tmp_path, monkeypatch, mode, fault):
+    import run_dcu_audit as audit
+    from run_validation import PASSKEY_PROTOCOL, write_result
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    diagnostic = mode == "uniform"
+    keys = [87264, 31957]
+    raw = Tokenizer(models.WordLevel({"87264": 0, "31957": 1, "<eos>": 2, "<unk>": 3}, unk_token="<unk>"))
+    PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>").save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text('{"eos_token_id": 2}', encoding="utf-8")
+    steps = audit.plan("benchmark", tmp_path, tmp_path, uniform_diagnostic=diagnostic)
+    step = next(s for s in steps if s.name == mode)
+    args = audit.arguments(step.command[2:])
+    verifier = audit.PasskeyVerifier(tmp_path)
+    if fault == "missing_length":
+        args.prompt_lengths.pop()
+    elif fault == "short_only":
+        args.prompt_lengths, args.repetitions = [255], 1
+    elif fault == "one_repetition":
+        args.repetitions = 1
+    elif fault == "one_key":
+        args.keys = [keys[0]]
+
+    def row(length, index, trial):
+        key = args.keys[index % len(args.keys)]
+        answer = keys[0] if diagnostic else key
+        token = keys.index(answer)
+        return dict(trial=trial, passkey=key, correct=key == answer, prompt_tokens=length,
+                    prompt_sha256=verifier.prompt_hash(length, key), output_token_ids=[token] + [2] * 31,
+                    output_tokens=32, text=str(answer), answer_before_eos=str(answer), answer_token_ids=[token],
+                    finish_reason="length", ttft_s=1, mean_decode_s=1, output_tokens_per_s=1)
+
+    rows = [row(n, i, f"{n}-{i}") for n in args.prompt_lengths for i in range(args.repetitions)]
+    config = dict(vars(args), audit_pages=False)
+    data = dict(config=config, passkey_protocol=PASSKEY_PROTOCOL, tokenizer_identity=verifier.identity,
+                passkey_stop_token_ids=[2], build_sha256=audit.benchmark_identity(tmp_path, verifier.identity),
+                warmup_requests=[row(255, 0, "warmup")], requests=rows)
+    if diagnostic:
+        count = len(rows) + 1
+        tokens = args.prompt_lengths[-1] + 31
+        layer = dict(name="attention", backend="CUSTOM", dtype="torch.uint8", donor_policy="uniform",
+                     decode_mode="reference", donor_backend="torch", direct_write=False, tile=32,
+                     prefill_calls=count, decode_calls=31 * count, peak_tokens=tokens,
+                     active_tokens=tokens, sealed_pages=tokens // 64)
+        data["execution_start"] = [{"attention": [0, 0, 0]}]
     else:
-        assert "diagnostic_report_error" in last
+        layer = dict(backend="native", dtype="torch.bfloat16")
+    data["cache"] = dict(layers=[layer], pool_pages=1024, decode_workspace_bytes=0)
+    if fault == "wrong_output":
+        config["output"] = tmp_path / "other.json"
+    elif fault == "wrong_model":
+        config["model"] = tmp_path / "other"
+    elif fault == "build":
+        data["build_sha256"] = "a" * 64
+    elif fault == "mode":
+        config["mode"] = "reference"
+    elif fault == "missing_request":
+        rows.pop()
+    elif fault == "missing_warmup":
+        data["warmup_requests"].clear()
+    elif fault == "swapped_keys":
+        rows[0]["passkey"] = keys[1]
+    elif fault == "not_marked":
+        config["diagnostic_only"] = False
+    elif fault == "claimed_miss":
+        rows[0]["correct"] = False
+    elif fault == "claimed_hit":
+        rows[1]["correct"] = True
+    elif fault == "wrong_answer":
+        rows[1]["answer_before_eos"] = "0"
+
+    def child(cmd, *, stdout, **kwargs):
+        digest = write_result(args.output, data)
+        if fault == "wrong_digest":
+            digest = "a" * 64
+        stdout.write(b"INQUANT_SHUTDOWN_BEGIN timeout=60.0\n[shutdown] MPClient: complete\nINQUANT_SHUTDOWN_END\n")
+        stdout.write(f"INQUANT_RESULT_SHA256 {digest}\n".encode())
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(audit.subprocess, "run", child)
+    assert audit.execute([step], tmp_path, {}) == int(fault is not None)
+    last = json.loads((tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert last["return_code"] == 0 and not last["shutdown_issues"]
+    if fault:
+        assert ("diagnostic_report_error" if diagnostic else "benchmark_report_error") in last
+    elif diagnostic:
+        assert last["diagnostic_only"] and last["passkey_correct"] == 3 and last["passkey_total"] == 6

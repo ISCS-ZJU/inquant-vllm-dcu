@@ -92,6 +92,7 @@ def test_audit_reads_log_after_child_exits(validation, tmp_path, monkeypatch, lo
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(audit.subprocess, "run", simulate)
+    monkeypatch.setattr(audit, "verify_generation", lambda *args: {})
     step = audit.Step("bf16", ("python", "run_validation.py"))
     assert audit.execute([step], tmp_path, {}) == int(problem is not None)
     status = json.loads((tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()[-1])

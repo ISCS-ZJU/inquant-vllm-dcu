@@ -11,7 +11,7 @@ from tempfile import mkdtemp
 
 from compare_validation import PasskeyVerifier, load_result
 from dcu_check_result import checks_passed, operator_arguments, operator_coverage, operator_evidence
-from run_validation import INQUANT_DCU, arguments, benchmark_identity, shutdown_issues
+from run_validation import INQUANT_DCU, arguments, benchmark_identity, method_label, shutdown_issues
 
 
 @dataclass(frozen=True)
@@ -102,22 +102,27 @@ def operator_status(path, argv=()):
     return not failures, failures
 
 
-def verify_smoke(step, run_dir, env):
+def verify_generation(step, run_dir, env, verifiers):
+    """Compare each child report with the command launched by the parent."""
     path = run_dir / f"{step.name}.json"
     result = load_result(path, allow_legacy=False)
     try:
         args = arguments(step.command[2:])
     except SystemExit as error:
-        raise ValueError("Invalid smoke command") from error
+        raise ValueError("Invalid generation command") from error
     expected = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     expected["audit_pages"] = env.get("INQUANT_V2_AUDIT_PAGES") == "1"
-    if args.output != path or step.name != f"smoke-{args.mode}" or result["config"] != expected:
-        raise ValueError("Smoke result differs from the requested mode, inputs or output path")
-    verifier = PasskeyVerifier(args.model)
+    if (args.output != path or step.name.removeprefix("smoke-") != method_label(args.mode)
+            or result["config"] != expected):
+        raise ValueError(f"{step.name}: result differs from the requested mode, inputs or output path")
+    if args.model not in verifiers:
+        verifiers[args.model] = PasskeyVerifier(args.model)
+    verifier = verifiers[args.model]
     if (result["tokenizer_identity"] != verifier.identity
             or result["build_sha256"] != benchmark_identity(args.model, verifier.identity)):
-        raise ValueError("Smoke result differs from the current tokenizer or build")
-    verifier.check(result, allow_page_audit=True)
+        raise ValueError(f"{step.name}: result differs from the current tokenizer or build")
+    verifier.check(result, allow_page_audit=step.name.startswith("smoke-"), allow_diagnostic=args.diagnostic_only)
+    return result
 
 
 def execute(steps, run_dir, env):
@@ -125,6 +130,7 @@ def execute(steps, run_dir, env):
         with (run_dir / "steps.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(), **entry}) + "\n")
 
+    verifiers = {}
     for step in steps:
         log = run_dir / f"{step.name}.log"
         print(f"{step.name}: {log}", flush=True)
@@ -141,6 +147,7 @@ def execute(steps, run_dir, env):
                 stderr.write(f"{type(error).__name__}: {error}\n".encode("utf-8"))
                 code = 127
         details = {}
+        generation = len(step.command) > 1 and Path(step.command[1]).name == "run_validation.py"
         if step.name == "operators":
             try:
                 passed, details["failures"] = operator_status(run_dir / "operators.json", step.command[2:])
@@ -148,27 +155,21 @@ def execute(steps, run_dir, env):
                     details["operator_report_error"] = "Operator report failed"
             except (OSError, ValueError) as error:
                 details["operator_report_error"] = f"{type(error).__name__}: {error}"
-        elif step.name.startswith("smoke-") and not code:
+        elif generation and not code:
+            kind = "smoke" if step.name.startswith("smoke-") else "benchmark"
+            if step.name == "uniform" and "--diagnostic-only" in step.command:
+                kind = "diagnostic"
             try:
-                verify_smoke(step, run_dir, env)
+                report = verify_generation(step, run_dir, env, verifiers)
+                if kind == "diagnostic":
+                    rows = report["requests"]
+                    details["diagnostic_only"] = True
+                    details["passkey_correct"] = sum(r["correct"] for r in rows)
+                    details["passkey_total"] = len(rows)
+                    print(f"Uniform diagnostic only. Passkeys {details['passkey_correct']}/{len(rows)}")
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, ImportError) as error:
-                details["smoke_report_error"] = f"{type(error).__name__}: {error}"
-        elif step.name == "uniform" and "--diagnostic-only" in step.command and not code:
-            try:
-                diagnostic = json.loads((run_dir / "uniform.json").read_text(encoding="utf-8"))
-                rows = diagnostic["requests"]
-                if (not isinstance(diagnostic["config"], dict)
-                        or diagnostic["config"].get("diagnostic_only") is not True
-                        or diagnostic["config"].get("mode") != "uniform"
-                        or not isinstance(rows, list) or not rows or any(type(r["correct"]) is not bool for r in rows)):
-                    raise ValueError("Invalid diagnostic requests")
-                details["diagnostic_only"] = True
-                details["passkey_correct"] = sum(r["correct"] for r in rows)
-                details["passkey_total"] = len(rows)
-                print(f"Uniform diagnostic only. Passkeys {details['passkey_correct']}/{len(rows)}")
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                details["diagnostic_report_error"] = f"{type(error).__name__}: {error}"
-        if len(step.command) > 1 and Path(step.command[1]).name == "run_validation.py":
+                details[f"{kind}_report_error"] = f"{type(error).__name__}: {error}"
+        if generation:
             details["shutdown_issues"] = shutdown_issues(log)
         append_status(step=step.name, status="finished", return_code=code, **details)
         if code:

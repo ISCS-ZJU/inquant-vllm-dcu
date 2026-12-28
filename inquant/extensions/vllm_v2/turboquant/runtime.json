@@ -102,7 +102,7 @@
   "scripts_sha256": {
     "check_tensor_parallel.py": "4877390aa0bcf4f943167124f614891846059094ee0a78d5c9f11d4f3d43694a",
     "run_validation.py": "533e068428812b7a6c28206cb4c567d243d744b5b66792bab3eaa17d3d02daba",
-    "compare_validation.py": "89f10e6c59d0cdef4c2244a6a94b24b18900de93e321ed72f95221a9f8a0d854"
+    "compare_validation.py": "77cc00d82ffd5bb0c22f67b0a79a40953d950ebba9f61eda5d0864354889c5fd"
   },
   "prompt_sha256": {
     "qwen2": {

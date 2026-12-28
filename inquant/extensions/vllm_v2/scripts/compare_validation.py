@@ -49,9 +49,15 @@ def check_ranks(result, reports, config):
 
 
 def request_e2e_s(row):
-    expected = row["ttft_s"] + row["mean_decode_s"] * (row["output_tokens"] - 1)
+    ttft, decode = row["ttft_s"], row["mean_decode_s"]
+    # A single delivery may contain every output token, giving zero decode time.
+    if (not all(type(t) in (int, float) and math.isfinite(t) for t in (ttft, decode))
+            or ttft <= 0 or decode < 0):
+        raise ValueError(f"Invalid first-token or decode timing for {row['trial']}")
+    expected = ttft + decode * (row["output_tokens"] - 1)
     elapsed = row.get("e2e_s", expected)
-    if not math.isfinite(elapsed) or elapsed <= 0 or not math.isclose(elapsed, expected, rel_tol=1e-6):
+    if (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < ttft
+            or not math.isclose(elapsed, expected, rel_tol=1e-6)):
         raise ValueError(f"Inconsistent end-to-end timing for {row['trial']}")
     return elapsed
 
@@ -60,9 +66,12 @@ def request_identity(row):
     return tuple(row.get(k) for k in ("trial", "prompt_sha256", "prompt_tokens", "output_tokens", "passkey"))
 
 
-def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=False):
+def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=False, allow_diagnostic=False):
     config = result["config"]
     protocol = result.get("passkey_protocol")
+    if allow_diagnostic and (config.get("diagnostic_only") is not True or config.get("mode") != "uniform"
+                             or protocol != PASSKEY_PROTOCOL or tokenizer is None):
+        raise ValueError("Only explicit uniform diagnostics can record verified passkey misses")
     stops = result.get("passkey_stop_token_ids")
     if protocol is not None:
         if (protocol not in READABLE_PROTOCOLS or not isinstance(stops, list) or not stops
@@ -117,7 +126,8 @@ def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=
         if monitored != bool(config.get("measure_memory_peaks")):
             raise ValueError("Inconsistent allocator measurement")
     for r in rows + warmups + profile:
-        if ("mode" in config or protocol is not None or "correct" in r) and r.get("correct") is not True:
+        miss = allow_diagnostic and r.get("correct") is False
+        if not miss and ("mode" in config or protocol is not None or "correct" in r) and r.get("correct") is not True:
             raise ValueError(f"Failed passkey retrieval: {r['trial']}")
         if r["output_tokens"] != config.get("decode_tokens", r["output_tokens"]):
             raise ValueError(f"Wrong output length: {r['trial']}")
@@ -131,13 +141,15 @@ def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=
         if protocol is not None:
             end = next((i for i, t in enumerate(ids) if t in stops), len(ids))
             key = str(r["passkey"])
-            if (not end or r.get("answer_token_ids") != ids[:end]
-                    or r.get("answer_before_eos") != key or not isinstance(r.get("text"), str)
-                    or not r["text"].lstrip().startswith(key)):
+            if (r.get("answer_token_ids") != ids[:end] or not isinstance(r.get("text"), str)
+                    or (not miss and (not end or r.get("answer_before_eos") != key
+                                      or not r["text"].lstrip().startswith(key)))):
                 raise ValueError(f"Inconsistent answer before EOS: {r['trial']}")
-            if tokenizer is not None and not passkey_result(
-                    tokenizer, ids, stops, r["passkey"], vocabulary=vocabulary)["correct"]:
-                raise ValueError(f"Decoded answer before EOS does not match passkey: {r['trial']}")
+            if tokenizer is not None:
+                verdict = passkey_result(tokenizer, ids, stops, r["passkey"], vocabulary=vocabulary)
+                if (r["correct"] is not verdict["correct"]
+                        or r.get("answer_before_eos") != verdict["answer_before_eos"]):
+                    raise ValueError(f"Decoded answer before EOS does not match reported verdict: {r['trial']}")
         if (per_length is not None) != ("stream_updates" in r):
             raise ValueError("Inconsistent stream capture")
         if "stream_updates" in r:
@@ -149,7 +161,7 @@ def check_protocol(result, *, tokenizer=None, vocabulary=None, allow_page_audit=
                     or any(a >= b for a, b in zip(times, times[1:]))
                     or times[0] != r["ttft_s"] or not math.isclose(times[-1], request_e2e_s(r))):
                 raise ValueError(f"Incomplete stream or inconsistent timing: {r['trial']}")
-    if config.get("diagnostic_only", False) is not False:
+    if not allow_diagnostic and config.get("diagnostic_only", False) is not False:
         raise ValueError("Diagnostic-only results cannot be used for timing comparisons")
 
 
@@ -249,7 +261,7 @@ class PasskeyVerifier:
             self.prompts[length, key] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
         return self.prompts[length, key]
 
-    def check(self, result, *, allow_page_audit=False):
+    def check(self, result, *, allow_page_audit=False, allow_diagnostic=False):
         mode = result["config"]["mode"]
         legacy = result["passkey_protocol"] == LEGACY_PASSKEY_PROTOCOL
         if result["passkey_stop_token_ids"] != self.stops:
@@ -260,7 +272,8 @@ class PasskeyVerifier:
                     for k in ("files", "chat_template_sha256"))
                     or not all(identity.get(k) for k in ("transformers", "tokenizers"))):
                 raise ValueError(f"{mode}: checkpoint or tokenizer differs from the recorded run")
-        check_protocol(result, tokenizer=self.tokenizer, vocabulary=self.vocabulary, allow_page_audit=allow_page_audit)
+        check_protocol(result, tokenizer=self.tokenizer, vocabulary=self.vocabulary,
+                       allow_page_audit=allow_page_audit, allow_diagnostic=allow_diagnostic)
         reports = worker_caches(result)
         check_ranks(result, reports, self.config)
         for report in reports:

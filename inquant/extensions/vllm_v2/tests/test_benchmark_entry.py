@@ -35,6 +35,31 @@ def test_timing_row_supports_legacy_results_and_rejects_changed_wall_time():
         request_e2e_s({**row, "e2e_s": 4.5})
 
 
+@pytest.mark.parametrize("explicit_e2e", [False, True])
+@pytest.mark.parametrize("first,decode", [
+    (-0.1, 1.1 / 31), (0, 1 / 31), (2, -1 / 31), (1, -1e-12),
+    (float("nan"), 0), (1, float("inf")), (True, 0), (1, False),
+])
+def test_invalid_timing_components_are_rejected_without_a_trace(first, decode, explicit_e2e):
+    from compare_validation import request_e2e_s
+
+    row = dict(trial="255-0", ttft_s=first, mean_decode_s=decode, output_tokens=32)
+    if explicit_e2e:
+        row["e2e_s"] = 1.0
+    with pytest.raises(ValueError, match="timing"):
+        request_e2e_s(row)
+
+
+def test_merged_delivery_permits_zero_decode_but_not_a_late_first_token():
+    from compare_validation import request_e2e_s
+
+    row = dict(trial="255-0", ttft_s=1.0, mean_decode_s=0.0, output_tokens=32)
+    assert request_e2e_s(row) == request_e2e_s(dict(row, e2e_s=1.0)) == 1.0
+    for elapsed in (0.9999999, float("inf"), float("nan"), True):
+        with pytest.raises(ValueError, match="timing"):
+            request_e2e_s(dict(row, e2e_s=elapsed))
+
+
 def test_timing_pair_requires_same_frozen_context():
     from compare_validation import paired_requests
 

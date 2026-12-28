@@ -74,7 +74,32 @@ def test_gsm8k_grouped_wrong_value_still_fails():
     assert not grade("gsm8k", r"\boxed{160{,}000}", "162000")
 
 
-@pytest.mark.parametrize("legacy", ["explicit-boxed-gsm8k+math-verify-0.8.0", "gsm8k-boxed-v2"])
+@pytest.mark.parametrize(("answer", "target"), [
+    (r"2\ \text{hours}", "2"), (r"5\ \text{hours}", "5"),
+    (r"2\text{ hours}", "2"), (r"2 \text{hours}", "2"),
+    (r"2\,\mathrm{hours}", "2"), (r"\frac{3}{2} \text{ feet}", "1.5"),
+    (r"\$118{,}000\text{ dollars}", "118000"), (r"8 \, \mathrm{m/s}", "8"),
+])
+def test_gsm8k_terminal_unit_spacing(answer, target):
+    prediction = r"\boxed{" + answer + "}"
+    assert grade("gsm8k", prediction, target, finish_reason="stop")
+    assert not grade("gsm8k", prediction, "0", finish_reason="stop")
+    assert not grade("gsm8k", prediction, target, finish_reason="length")
+
+
+@pytest.mark.parametrize("answer", [
+    r"€77\text{ is wrong}", r"\$118{,}000\text{ or zero}",
+    r"\$118{,}000\text{ minus one}", r"\$118{,}000\text{ or 0}",
+    r"2\ \mathrm{hours or minutes}", r"2\text{hours}\text{days}",
+    r"2\text{ }", r"2\text{unknown}", r"1\ 2\text{hours}", r"1\,2\text{hours}",
+])
+def test_gsm8k_invalid_unit_or_spacing_never_promotes_a_number(answer):
+    assert gsm_number(r"\boxed{" + answer + "}") is None
+
+
+@pytest.mark.parametrize("legacy", [
+    "explicit-boxed-gsm8k+math-verify-0.8.0", "gsm8k-boxed-v2", "gsm8k-boxed-v3",
+])
 def test_gsm8k_resume_cannot_reuse_legacy_grades(legacy):
     from inquant.benchmarks import grading_protocol, score_row, validate_resume_row
 
@@ -82,7 +107,7 @@ def test_gsm8k_resume_cannot_reuse_legacy_grades(legacy):
     prediction = "#### Step 2\n" + r"\boxed{3}"
     assert score_row(row, prediction, finish_reason="eos") == 1
     assert score_row(row, prediction, finish_reason="length") == 0
-    assert grading_protocol(row) == "gsm8k-boxed-v3"
+    assert grading_protocol(row) == "gsm8k-boxed-v4"
     previous = {"status": "ok", "dataset_fingerprint": "test", "max_new_tokens": 100,
                 "grading": legacy}
     with pytest.raises(ValueError, match="grading protocol"):

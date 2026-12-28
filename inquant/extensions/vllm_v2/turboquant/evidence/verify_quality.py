@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from statistics import mean, median
 
 from verify import BF, IQ, MODELS, ROUNDS, T3, T4, change, measurements, require, round_changes, verify_selection
@@ -15,8 +16,9 @@ OVERVIEW = HERE.parents[4] / "README.md"
 SUMMARY = EXT / "DCU_DELIVERY_SUMMARY.md"
 DETAIL = HERE / "README.md"
 EVIDENCE = EXT / "evidence/EVIDENCE.md"
-QUALITY_SHA256 = "edda35526d4ad6587943853223f784d2047d47ca76e3c1310e2424efc662a4e9"
-BASE_SHA256 = "1d38c0bcdf0902624b44679683bceaa9971dfd3a2647b785052baba1453b3752"
+QUALITY_SHA256 = "7933b7b2c1ed79337c8b7cb6969e7c211280de5f2e175c505ce3c0f1cde344a0"
+BASE_SHA256 = "e806de852176a823bdfc368906715714c24f4fda66b31fd581e0c5abe7bc83af"
+LONGBENCH_SHA256 = "ea037cca03f7b2bbf3cb66a9d469c047781caaea83b32153bd475f01b7418a06"
 # Item count, valid digits and denominator for one item.
 SCORING = {
     "gsm8k": (1319, "01", 1),
@@ -53,13 +55,15 @@ def percentages(scores):
     return [f"{x:.2f}%" for x in values]
 
 
+def checked_json(path, expected):
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    require(sha256(data).hexdigest() == expected, f"{path.name}: unexpected SHA-256")
+    return json.loads(data)
+
+
 def compute():
-    data = (HERE / "quality.json").read_bytes().replace(b"\r\n", b"\n")
-    require(sha256(data).hexdigest() == QUALITY_SHA256, "quality.json: unexpected SHA-256")
-    tq = json.loads(data)
-    baseline_data = (EXT / "evidence/measurements.json").read_bytes().replace(b"\r\n", b"\n")
-    require(sha256(baseline_data).hexdigest() == BASE_SHA256, "measurements.json: unexpected SHA-256")
-    base = json.loads(baseline_data)
+    tq = checked_json(HERE / "quality.json", QUALITY_SHA256)
+    base = checked_json(EXT / "evidence/measurements.json", BASE_SHA256)
     for group in (base, tq):
         require(group["schema"] == 1 and set(group["models"]) == set(MODELS), "Expected six models")
     results = {}
@@ -70,6 +74,26 @@ def compute():
         groups = (baseline_scores(baseline, 0), baseline_scores(baseline, 1), quantized[T4], quantized[T3])
         results[name] = {key: percentages(marks) for key, marks in zip(METHODS, groups, strict=True)}
     return results, base
+
+
+def check_notes(path, heading, *claims):
+    """Bind each figure to its comparison in the relevant section, outside tables."""
+    def plain(text):
+        return re.sub(r"[\s*，。；：、（）]", "", text)
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    require(lines.count(heading) == 1, f"{path}: missing or duplicate {heading}")
+    lines = lines[lines.index(heading) + 1:]
+    notes = []
+    for line in lines:
+        if line.startswith("#"):
+            break
+        if not line.startswith("|"):
+            notes.append(plain(line))
+    text = "\n".join(notes)
+    for claim in claims:
+        require(text.count(plain(claim)) == 1,
+                f"{path} ({heading}): expected one mention of {claim!r}")
 
 
 def check_table(path, header, expected):
@@ -95,8 +119,22 @@ def signed(value):
     return f"{value:+.2f}%".replace("-", "−")
 
 
+def check_longbench():
+    data = checked_json(EXT / "evidence/longbench.json", LONGBENCH_SHA256)
+    rows = []
+    for model, entry in data["models"].items():
+        mode = "g32_fused" if model == "Qwen3-14B" else "fused"
+        pair = (entry["requests"]["bf16"], entry["requests"][mode])
+        scores = [f"{100 * mean(r[1] for r in arm):.2f}" for arm in pair]
+        hits = [str(sum(r[2] for r in arm)) for arm in pair]
+        rows.append([model, " / ".join(scores), " / ".join(hits)])
+    check_notes(EVIDENCE, "## LongBench", "每格依次列出 BF16 / InQuant_DCU")
+    check_table(EVIDENCE, ["模型", "平均 F1（× 100）", "命中全部事实要点的题数（共 32 题）"], rows)
+
+
 def check_paired(results, base):
     paired, fixed, parity, followup = [], [], [], []
+    fixed_changes = []
     modes = ("bf16", "fused")
     for model, methods in results.items():
         short = model.removesuffix("-Instruct")
@@ -110,8 +148,9 @@ def check_paired(results, base):
         deltas = []
         for i in (1, 2):
             bf, iq = (median(r[3] for r in arms[f"round{i}-{arm}"]["requests"]) for arm in modes)
-            deltas.append(signed(change(iq, bf)))
-        fixed.append([short, *deltas])
+            deltas.append(change(iq, bf))
+        fixed_changes.extend(deltas)
+        fixed.append([short, *map(signed, deltas)])
 
         diagnostic = base["parity_diagnostics"][model]
         bf, iq = (diagnostic["median_seconds"][key] for key in ("bf16", "candidate"))
@@ -125,10 +164,42 @@ def check_paired(results, base):
     check_table(EVIDENCE, ["模型", "第一轮耗时变化", "第二轮耗时变化"], fixed)
     check_table(EVIDENCE, ["模型", "参数标识", "BF16", "InQuant_DCU", "相对 BF16 的耗时变化"], parity)
     check_table(EVIDENCE, ["模型", "TP", "BF16", "128 页", "512 页", "512 页相对 BF16", "512 页相对 128 页"], followup)
+    check_notes(SUMMARY, "## BF16 与 InQuant_DCU 配对结果", "每格均按 BF16 / InQuant_DCU 排列")
+    check_notes(EVIDENCE, "## 与 BF16 的两轮计时", "正值表示 InQuant_DCU 用时更长，负值表示更快")
+    check_notes(EVIDENCE, "## 参数对照", "表中耗时单位为秒")
+    check_notes(EVIDENCE, "### 每批封存页数对耗时的影响", "单位为秒")
+    return min(fixed_changes), max(fixed_changes)
+
+
+def check_comparisons(means, fixed_range, seconds, active):
+    reductions = {key: f"{-value:.2f}%" for key, value in means.items()}
+    bf16 = f"InQuant_DCU 相对 BF16 的耗时平均降低 {reductions[BF]}"
+    faster = "负值表示 InQuant_DCU 更快"
+    low, high = fixed_range
+    check_notes(OVERVIEW, "## 实验结果",
+                "精度三列按 BF16 / InQuant_DCU / TurboQuant 4-bit NC 排列",
+                "InQuant_DCU 相对 BF16 / SnapKV / TurboQuant 4-bit NC 的节省比例", faster,
+                f"InQuant_DCU 相对 TurboQuant 4-bit NC 的耗时平均降低 {reductions[T4]}", bf16,
+                f"各模型每轮的耗时增加 {low:.2f}% 至 {high:.2f}%")
+    check_notes(DETAIL, "# TurboQuant 精度、KV 占用与端到端耗时对比",
+                f"InQuant_DCU 的 32K 单请求端到端耗时相对 TurboQuant 4-bit NC（TQ4）平均降低 {reductions[T4]}，"
+                f"相对 TurboQuant 3-bit NC（TQ3）平均降低 {reductions[T3]}")
+
+    model = "Qwen2.5-7B-Instruct"
+    iq, tq4 = (active[model, key] for key in (IQ, T4))
+    check_notes(DETAIL, "## 32K KV 占用", "单位为 MiB",
+                f"Qwen2.5-7B 为例，InQuant_DCU 占用 {iq:,} 字节，TQ4 占用 {tq4:,} 字节",
+                f"相对 TQ4，InQuant_DCU 节省 {-change(iq, tq4):.2f}%")
+    iq, tq4, tq3 = (seconds[model, "h1", key] for key in (IQ, T4, T3))
+    check_notes(DETAIL, "## 端到端耗时变化", faster, bf16,
+                f"Qwen2.5-7B 的 h1 为例，InQuant_DCU 的中位耗时为 {iq:.6f} 秒，"
+                f"TQ4 为 {tq4:.6f} 秒，TQ3 为 {tq3:.6f} 秒",
+                f"InQuant_DCU 相对 TQ4 和 TQ3 的耗时变化分别为 {signed(change(iq, tq4))} 和 {signed(change(iq, tq3))}")
 
 
 def check_tables(results, base):
-    check_paired(results, base)
+    fixed_range = check_paired(results, base)
+    check_longbench()
     seconds, active = measurements(verify_selection())
     overview, quality, memory, timing = [], [], [], []
     averages = {key: [] for key in (BF, T4, T3)}
@@ -160,15 +231,13 @@ def check_tables(results, base):
     check_table(DETAIL, ["模型", "方法", "GSM8K", "MATH-500", "32K NIAH", "32K VT", "32K RULER"], quality)
     check_table(DETAIL, ["模型", "InQuant_DCU", "BF16", "SnapKV", "TQ4", "TQ3"], memory)
     check_table(DETAIL, ["模型", *(f"对 TQ4（{r}）" for r in ROUNDS), "对 TQ4 平均", "对 TQ3 平均"], timing)
-    for path, methods in ((OVERVIEW, (T4, BF)), (DETAIL, (T4, T3, BF))):
-        text = path.read_text(encoding="utf-8")
-        for method in methods:
-            require(f"**{-means[method]:.2f}%**" in text, f"{path}: incorrect mean time reduction vs {method}")
+    check_comparisons(means, fixed_range, seconds, active)
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--check-tables", action="store_true", help="Check published accuracy, passkey, KV and time tables")
+    cli.add_argument("--check-tables", action="store_true",
+                     help="Check published accuracy, LongBench, passkey, KV and time tables and their comparison notes")
     args = cli.parse_args()
     results, base = compute()
     if args.check_tables:

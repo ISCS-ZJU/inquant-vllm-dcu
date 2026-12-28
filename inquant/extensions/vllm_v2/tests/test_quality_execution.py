@@ -413,11 +413,12 @@ def test_unbound_archive_requires_explicit_diagnostic_rescoring():
 
 @pytest.mark.parametrize("length", [4, 63, 65])
 def test_quality_pair_reports_requests_without_compressed_history(length):
-    from compare_quality import compare
+    from compare_quality import EVALUATION_SHA256, compare
 
     payload = json.dumps(cases(length)).encode()
     report = compare(payload, [exported(arm(payload, "bf16"))], [exported(arm(payload, "fused"))], False, 0)
     assert report["grading"] == GSM8K_GRADER
+    assert report["grading_module_sha256"] == EVALUATION_SHA256
     assert report["execution_verified"] and report["complete_prepared_coverage"]
     assert report["diagnostic_partial"] and not report["whole_math_test_split"]
     assert report["cases_without_history_reads"] == int(length < 64)
@@ -663,6 +664,28 @@ def test_invalid_execution_rejected_even_with_partial_coverage(problem):
         batch["slice"] = [0, 0]
     with pytest.raises(ValueError):
         compare(payload, [exported(arm(payload, "bf16"))], [exported(candidate)], True, 0)
+
+
+@pytest.mark.parametrize("dataset", ["gsm8k", "math500", "ruler_v1"])
+def test_grading_checks_the_loaded_module_before_scoring(dataset, tmp_path, monkeypatch):
+    from compare_quality import GRADING_MODULES, score_records, verify_grader
+
+    module, expected = GRADING_MODULES[dataset]
+    local = tmp_path / "grader.py"
+    local.write_bytes(Path(module.__file__).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    monkeypatch.setattr(module, "__file__", str(local))
+    assert verify_grader(dataset) == expected
+    local.write_bytes(local.read_bytes() + b"# different build\n")
+    with pytest.raises(ValueError, match="unexpected grader"):
+        score_records(dataset, [], [])
+
+
+def test_grading_rejects_mismatched_gsm8k_protocol(monkeypatch):
+    from compare_quality import evaluation, score_records
+
+    monkeypatch.setattr(evaluation, "GSM8K_GRADER", "other")
+    with pytest.raises(ValueError, match="unexpected grader"):
+        score_records("gsm8k", [], [])
 
 
 def test_gsm8k_length_cap_is_a_scored_parse_failure():

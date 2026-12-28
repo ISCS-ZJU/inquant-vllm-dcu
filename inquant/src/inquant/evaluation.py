@@ -23,14 +23,32 @@ def last_boxed(text: str) -> str | None:
     return None
 
 
-GSM8K_GRADER = "gsm8k-boxed-v3"
+GSM8K_GRADER = "gsm8k-boxed-v4"
+
+# A terminal TeX label may describe the scalar, but must not contain a
+# second answer, an operation or a qualification such as "is wrong".
+_GSM_UNITS = {
+    "second", "seconds", "minute", "minutes", "hour", "hours", "day", "days",
+    "week", "weeks", "month", "months", "year", "years", "per month",
+    "dollar", "dollars", "euro", "euros", "cent", "cents", "percent",
+    "mm", "cm", "m", "km", "meter", "meters", "kilometer", "kilometers",
+    "inch", "inches", "foot", "feet", "yard", "yards", "mile", "miles",
+    "ml", "liter", "liters", "g", "kg", "gram", "grams", "kilogram", "kilograms",
+    "ounce", "ounces", "pound", "pounds", "m/s", "km/h", "miles per hour", "calories/day",
+    "button", "buttons", "buttons total", "st place", "nd place", "rd place", "th place",
+}
 
 
 def _gsm_scalar(answer: str) -> Decimal | None:
     """Accept exactly one number, optionally with a currency, percent or LaTeX unit."""
-    answer = re.sub(r"\\(?:text|mathrm)\{[^{}\d]*\}\s*\.?\s*$", "", answer.strip())
-    answer = answer.replace(r"\,", "").replace(r"\$", "$").replace(r"\%", "%").strip()
-    answer = answer.removesuffix(".").strip()
+    answer = answer.strip().removesuffix(".").strip()
+    # Consume TeX spacing only at the unit boundary, never between digits.
+    unit = re.search(r"(?:\\[ ,]\s*)?\\(?:text|mathrm)\{([^{}]+)\}\Z", answer)
+    if unit:
+        if " ".join(unit[1].lower().split()) not in _GSM_UNITS:
+            return None
+        answer = answer[:unit.start()].rstrip()
+    answer = answer.replace(r"\$", "$").replace(r"\%", "%")
     if answer.startswith("$") and answer.endswith("$"):
         answer = answer[1:-1].strip()
     if answer.startswith(("$", "€")):

@@ -10,12 +10,30 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-from inquant.benchmarks import ruler_score
-from inquant.evaluation import GSM8K_GRADER, gsm_number, last_boxed
+from inquant import benchmarks, evaluation
 
 from prepare_quality import digest, published_ruler, quality_tokenizer, validate_prepared
 from run_quality import checked_prediction, placement, quality_settings, record_matches, verified_prefix
 from run_validation import write_result
+
+
+# Package versions alone do not identify the scoring code in an editable install.
+GSM8K_GRADER = "gsm8k-boxed-v4"
+EVALUATION_SHA256 = "2e6996c57f5a9fbe8b147712353b9d13d4e31ad2a5a7a68f3e47fc11c5210cd9"
+GRADING_MODULES = {
+    "gsm8k": (evaluation, EVALUATION_SHA256),
+    "math500": (evaluation, EVALUATION_SHA256),
+    "ruler_v1": (benchmarks, "03a6de5546b7e25f604eac534ee8e89026f70b34854053b6c3eeaf5bca5aef73"),
+}
+
+
+def verify_grader(dataset):
+    module, expected = GRADING_MODULES[dataset]
+    actual = digest(Path(module.__file__).read_bytes().replace(b"\r\n", b"\n"))
+    if actual != expected or (dataset == "gsm8k" and evaluation.GSM8K_GRADER != GSM8K_GRADER):
+        raise ValueError(f"{dataset}: unexpected grader in {module.__name__}. "
+                         "Reinstall inquant-qwen from the same checkout as compare_quality.py")
+    return actual
 
 
 def checked_shard(shard, prepared_sha, cases, modes, *, allow_unbound=False):
@@ -79,6 +97,7 @@ def load_arm(paths, prepared_sha, cases, modes, *, allow_unbound=False):
 
 
 def math500_scores(rows):
+    verify_grader("math500")
     from math_verify import LatexExtractionConfig, parse, verify
 
     if version("math-verify") != "0.8.0":
@@ -86,7 +105,7 @@ def math500_scores(rows):
     config = [LatexExtractionConfig()]
     result = []
     for row in rows:
-        box = last_boxed(row["prediction"])
+        box = evaluation.last_boxed(row["prediction"])
         target = parse("$" + row["answer"] + "$", extraction_config=config, parsing_timeout=None)
         if not target:
             raise ValueError(f"Unparseable official MATH-500 reference: {row['id']}")
@@ -112,17 +131,18 @@ def math500_batch(rows):
 
 
 def score_records(dataset, cases, records):
+    verify_grader(dataset)
     if dataset == "math500":
         rows = [{"id": case["id"], "answer": case["answer"], "prediction": record["prediction"]}
                 for case, record in zip(cases, records, strict=True)]
         return [grade for i in range(0, len(rows), 20) for grade in math500_batch(rows[i:i + 20])]
     if dataset == "ruler_v1":
-        return [{"score": ruler_score(row["prediction"], case["answer"], case["task"])}
+        return [{"score": benchmarks.ruler_score(row["prediction"], case["answer"], case["task"])}
                 for case, row in zip(cases, records, strict=True)]
     grades = []
     for case, row in zip(cases, records, strict=True):
-        gold = gsm_number(case["answer"], gold=True)
-        guess = gsm_number(row["prediction"], finish_reason=row.get("finish_reason"))
+        gold = evaluation.gsm_number(case["answer"], gold=True)
+        guess = evaluation.gsm_number(row["prediction"], finish_reason=row.get("finish_reason"))
         if gold is None:
             raise ValueError(f"Unparseable official GSM8K reference: {case['id']}")
         grades.append({"score": float(guess is not None and guess == gold), "parse_failure": guess is None})
@@ -198,7 +218,7 @@ def compare(payload, baseline_paths, candidate_paths, allow_partial, repeats, *,
     timeouts = sum(g.get("grader_timeout", False) for g in a_grades + b_grades)
     grading = {"ruler_v1": "ruler_v1", "gsm8k": GSM8K_GRADER, "math500": "math_verify==0.8.0"}
     bound = a["request_identity_verified"]
-    return {"dataset": dataset, "grading": grading[dataset],
+    return {"dataset": dataset, "grading": grading[dataset], "grading_module_sha256": verify_grader(dataset),
             "model": data["model"], "candidate_mode": b["mode"], "prepared_sha256": signature,
             "complete_prepared_coverage": len(native) == len(cases), "paired_examples": len(native),
             "execution_verified": bound, "request_identity_verified": bound,
