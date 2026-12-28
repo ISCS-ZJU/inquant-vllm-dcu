@@ -34,6 +34,24 @@ def test_release_rejects_wrong_coverage_or_invalid_measurements(defect):
         recompute(evidence)
 
 
+@pytest.mark.parametrize("arm,max_pages", [
+    ("bf16-32k", 1024), ("fused-32k", 4481), ("fused-small-32k", 896),
+])
+@pytest.mark.parametrize("rank", range(4))
+def test_72b_pool_budget_applies_to_each_rank(arm, max_pages, rank):
+    from recompute_delivery import ADDENDUM, EVIDENCE, capacity_result
+
+    capacity = json.loads(EVIDENCE.read_bytes())["models"][ADDENDUM]["capacity"]
+    record = capacity["arms"][arm]
+    page_bytes = 80 * record["page_bytes_by_rank"][rank]
+    reserved = record["pool_reserved_bytes_by_rank"]
+    assert reserved[rank] == (max_pages * page_bytes + 4095) // 4096 * 4096
+    assert capacity_result(capacity)["passed"]
+    reserved[rank] = (max_pages + 1) * page_bytes
+    with pytest.raises(ValueError, match=f"budget in {arm} on rank {rank}"):
+        capacity_result(capacity)
+
+
 def test_delivery_rejects_duplicate_model_keys():
     from recompute_delivery import unique_fields
 

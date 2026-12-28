@@ -559,6 +559,74 @@ def allocator_peak(before, after):
     }
 
 
+async def collect_stream(engine, ids, params, trial, *, record_stream):
+    """Collect a single-sequence DELTA stream for one fixed-length request."""
+    # Keep the original prompt private so an adapter cannot change the expected input.
+    inputs = {"prompt_token_ids": ids.copy()}
+    expected = params.max_tokens
+
+    def check_prompt(tokens):
+        if isinstance(tokens, tuple):
+            tokens = list(tokens)
+        if not isinstance(tokens, list) or tokens != ids:
+            raise RuntimeError(f"Prompt changed or missing for {trial}")
+
+    generated, updates = [], []
+    first = last = echo = None
+    finished = False
+    if record_stream:
+        print(f"REQUEST_BEGIN {trial}", flush=True)
+    start = perf_counter()
+    async for update in engine.generate(inputs, params, trial):
+        if finished or getattr(update, "request_id", None) != trial:
+            raise RuntimeError(f"Unexpected or trailing response for {trial}")
+        outputs = getattr(update, "outputs", None)
+        if not isinstance(outputs, (list, tuple)) or len(outputs) != 1:
+            raise RuntimeError(f"Expected one output sequence for {trial}")
+        output, = outputs
+        index = getattr(output, "index", None)
+        if type(index) is not int or index != 0:
+            raise RuntimeError(f"Unexpected output index for {trial}")
+        token_ids = output.token_ids
+        if token_ids:
+            last = perf_counter()
+            if first is None:
+                first = last
+            if record_stream:
+                # 记录每次实际交付的时间和 token 数，避免把合并交付当成逐 token 计时。
+                updates.append(dict(elapsed_s=last - start, token_count=len(token_ids)))
+            generated.extend(token_ids)
+
+        # vLLM reuses the prompt list. Check it at the boundaries of each run
+        # of identical references, without scanning a 32K prompt per token.
+        returned = getattr(update, "prompt_token_ids", None)
+        if echo is None or returned is not echo:
+            if echo is not None:
+                check_prompt(echo)
+            check_prompt(returned)
+            echo = returned
+        finished = getattr(update, "finished", None)
+        reason = getattr(output, "finish_reason", None)
+        if not ((finished is False and reason is None) or (finished is True and reason == "length")):
+            raise RuntimeError(f"Invalid completion state for {trial}")
+    if record_stream:
+        print(f"REQUEST_END {trial}", flush=True)
+    count = len(generated)
+    if count != expected or first is None or not finished:
+        raise RuntimeError(f"Unexpected output length or unfinished stream for {trial}")
+    check_prompt(inputs.get("prompt_token_ids"))
+    check_prompt(echo)
+    elapsed = last - start
+    result = {
+        "output_tokens": count, "output_token_ids": generated,
+        "ttft_s": first - start, "mean_decode_s": (last - first) / (count - 1),
+        "e2e_s": elapsed, "finish_reason": reason, "output_tokens_per_s": count / elapsed,
+    }
+    if record_stream:
+        result["stream_updates"] = updates
+    return result
+
+
 async def benchmark(args):
     from transformers import AutoTokenizer
     from vllm import SamplingParams
@@ -591,46 +659,18 @@ async def benchmark(args):
             temperature=0, max_tokens=args.decode_tokens, ignore_eos=True,
             output_kind=RequestOutputKind.DELTA,
         )
-        generated, first, last = [], None, None
-        finish_reason = None
-        updates = []
         before = None
         if measure_memory:
             before = await engine.collective_rpc("inquant_v2_memory_snapshot", args=(True,))
-        if record_stream:
-            print(f"REQUEST_BEGIN {trial}", flush=True)
-        start = perf_counter()
-        async for update in engine.generate({"prompt_token_ids": ids}, params, trial):
-            output = update.outputs[0]
-            token_ids = output.token_ids
-            if output.finish_reason is not None:
-                finish_reason = output.finish_reason
-            if token_ids:
-                last = perf_counter()
-                if first is None:
-                    first = last
-                if record_stream:
-                    # 记录每次实际交付的时间和 token 数，避免把合并交付当成逐 token 计时。
-                    updates.append(dict(elapsed_s=last - start, token_count=len(token_ids)))
-                generated.extend(token_ids)
-        if record_stream:
-            print(f"REQUEST_END {trial}", flush=True)
-        if len(generated) != args.decode_tokens or first is None or finish_reason != "length":
-            raise RuntimeError(f"Unexpected output length for {trial}")
+        stream = await collect_stream(engine, ids, params, trial, record_stream=record_stream)
+        generated = stream["output_token_ids"]
         verdict = passkey_result(tokenizer, generated, stops, key, vocabulary=vocabulary)
         text = tokenizer.decode(generated, skip_special_tokens=True)
-        count = len(generated)
-        elapsed = last - start
         result = {
             "trial": trial, "prompt_tokens": length,
             "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
-            "output_tokens": count, "output_token_ids": generated, "text": text,
-            "passkey": key, **verdict,
-            "ttft_s": first - start, "mean_decode_s": (last - first) / (count - 1),
-            "e2e_s": elapsed, "finish_reason": finish_reason, "output_tokens_per_s": count / elapsed,
+            **stream, "text": text, "passkey": key, **verdict,
         }
-        if record_stream:
-            result["stream_updates"] = updates
         if before is not None:
             after = await engine.collective_rpc("inquant_v2_memory_snapshot")
             if len(before) != tp or len(after) != tp:

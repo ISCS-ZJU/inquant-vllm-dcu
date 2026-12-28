@@ -10,6 +10,12 @@ from statistics import median
 EVIDENCE = Path(__file__).resolve().parents[1] / "evidence" / "measurements.json"
 CORE = ("Qwen2.5-7B-Instruct", "Qwen2.5-32B-Instruct", "Qwen3-32B")
 ADDENDUM = "Qwen2.5-72B-Instruct"
+# Per-rank limits from the TP4 capacity runs, including storage padding.
+CAPACITY_BUDGET_BYTES = {
+    "bf16-32k": 5 * 2**30,
+    "fused-32k": 5 * 2**30,
+    "fused-small-32k": 2**30,
+}
 # Freeze the expected models and diagnostic configurations independently of
 # the data being scored. Only the five delivery cells enter the acceptance gate.
 TRIALS = {
@@ -179,7 +185,7 @@ def space_result(evidence):
 
 def capacity_result(evidence):
     arms = evidence["arms"]
-    require(arms.keys() == {"bf16-32k", "fused-32k", "fused-small-32k"}, "Missing a 72B capacity arm")
+    require(arms.keys() == CAPACITY_BUDGET_BYTES.keys(), "Wrong 72B capacity arms")
     layers, _, _ = KV_GEOMETRY[ADDENDUM]
     tp = 4
     sizes = kv_bytes(ADDENDUM)
@@ -197,6 +203,8 @@ def capacity_result(evidence):
         # IQ reserves page zero. The allocator may pad the storage to 4 KiB.
         required = active + 1 if mode == "fused" else active
         for rank, pool in enumerate(arm["pool_reserved_bytes_by_rank"]):
+            require(pool <= CAPACITY_BUDGET_BYTES[name],
+                    f"72B KV pool exceeds budget in {name} on rank {rank}")
             pages, padding = divmod(pool, layers * width)
             require(pages >= required and padding in (0, (-pages * layers * width) % 4096),
                     f"Invalid 72B KV capacity in {name} on rank {rank}")

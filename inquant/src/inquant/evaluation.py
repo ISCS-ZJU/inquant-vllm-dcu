@@ -23,7 +23,7 @@ def last_boxed(text: str) -> str | None:
     return None
 
 
-GSM8K_GRADER = "gsm8k-boxed-v2"
+GSM8K_GRADER = "gsm8k-boxed-v3"
 
 
 def _gsm_scalar(answer: str) -> Decimal | None:
@@ -33,12 +33,24 @@ def _gsm_scalar(answer: str) -> Decimal | None:
     answer = answer.removesuffix(".").strip()
     if answer.startswith("$") and answer.endswith("$"):
         answer = answer[1:-1].strip()
-    answer = re.sub(r"^([+-])\$(?=\d)", r"\1", answer)
-    answer = answer.removeprefix("$").removesuffix("%").strip()
+    if answer.startswith(("$", "€")):
+        answer = answer[1:]
+    else:
+        answer = re.sub(r"^([+-])[$€](?=\d)", r"\1", answer)
+    answer = answer.removesuffix("%").strip()
     fraction = re.fullmatch(r"\\(?:d?frac)\{([+-]?\d+)\}\{([+-]?\d+)\}", answer)
     if fraction:
         numerator, denominator = map(Decimal, fraction.groups())
         return numerator / denominator if denominator else None
+    # TeX thousands separators must be consistent across the entire integer.
+    for separator in (r"{,}", r",\!"):
+        if separator in answer:
+            groups = answer.split(separator)
+            if not re.fullmatch(r"[+-]?[0-9]{1,3}", groups[0]):
+                return None
+            if not all(re.fullmatch(r"[0-9]{3}", group) for group in groups[1:]):
+                return None
+            return Decimal("".join(groups))
     if not re.fullmatch(r"[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)", answer):
         return None
     return Decimal(answer.replace(",", ""))

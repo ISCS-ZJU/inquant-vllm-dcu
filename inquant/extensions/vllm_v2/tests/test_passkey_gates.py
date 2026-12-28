@@ -1,4 +1,5 @@
 """Regression tests for request-level evidence and combined DCU audit exit status."""
+import asyncio
 import json
 from pathlib import Path
 import sys
@@ -10,6 +11,92 @@ import pytest
 @pytest.fixture(autouse=True)
 def scripts(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+
+
+def delta(tokens, *, trial="255-0", prompt=(1, 2, 3), index=0, finished=False, reason=None):
+    output = SimpleNamespace(index=index, token_ids=tokens, finish_reason=reason)
+    return SimpleNamespace(request_id=trial, prompt_token_ids=prompt, finished=finished, outputs=[output])
+
+
+def stream(frames, *, record=True):
+    from run_validation import collect_stream
+
+    async def generate(inputs, params, trial):
+        for frame in frames:
+            yield frame
+
+    return asyncio.run(collect_stream(SimpleNamespace(generate=generate), [1, 2, 3],
+                                      SimpleNamespace(max_tokens=4), "255-0", record_stream=record))
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_only_nonempty_deltas_count_as_deliveries(monkeypatch, record):
+    clock = iter([5., 6., 9.])
+    monkeypatch.setattr("run_validation.perf_counter", lambda: next(clock))
+    result = stream([delta([]), delta([1, 2]), delta([]), delta([9, 3], prompt=[1, 2, 3]),
+                     delta([], finished=True, reason="length")], record=record)
+    assert result["output_token_ids"] == [1, 2, 9, 3]
+    assert result["finish_reason"] == "length"
+    assert result["ttft_s"] == result["mean_decode_s"] == 1.
+    assert result["e2e_s"] == 4.
+    if record:
+        assert result["stream_updates"] == [dict(elapsed_s=1., token_count=2),
+                                             dict(elapsed_s=4., token_count=2)]
+    else:
+        assert "stream_updates" not in result
+
+
+@pytest.mark.parametrize("bad_delta", [
+    dict(trial="warmup"), dict(index=1), dict(index=False),
+    dict(prompt=None), dict(prompt=[1, 2]), dict(prompt=[1, 3, 2]),
+    dict(reason="length"), dict(finished=True), dict(finished=True, reason="length"),
+])
+@pytest.mark.parametrize("tokens", [[], [2]])
+def test_check_even_empty_and_intermediate_deltas(tokens, bad_delta):
+    tail = [9, 3] if tokens else [2, 9, 3]
+    with pytest.raises(RuntimeError):
+        stream([delta([1]), delta(tokens, **bad_delta), delta(tail, finished=True, reason="length")])
+
+
+@pytest.mark.parametrize("size", [0, 2])
+def test_stream_requires_a_single_sequence(size):
+    frame = delta([1, 2, 9, 3], finished=True, reason="length")
+    frame.outputs *= size
+    with pytest.raises(RuntimeError, match="one output sequence"):
+        stream([frame])
+
+
+@pytest.mark.parametrize("tail", [
+    [], [delta([])], [delta([], reason="length")], [delta([], finished=True)],
+    [delta([], finished=True, reason="stop")],
+    [delta([], finished=True, reason="length"), delta([])],
+    [delta([], finished=True, reason="length"), delta([], finished=True, reason="length")],
+])
+def test_stream_requires_exactly_one_terminal_length_frame(tail):
+    with pytest.raises(RuntimeError):
+        stream([delta([1, 2, 9, 3]), *tail])
+
+
+@pytest.mark.parametrize("changed", ["submission", "echo", "replaced_echo"])
+def test_stream_rechecks_shared_lists_against_independent_input(changed):
+    from run_validation import collect_stream
+
+    ids = [1, 2, 3]
+
+    async def generate(inputs, params, trial):
+        echo = inputs["prompt_token_ids"].copy()
+        yield delta([1, 2], prompt=echo)
+        target = inputs["prompt_token_ids"] if changed == "submission" else echo
+        target[1] = 4
+        if changed == "replaced_echo":
+            yield delta([], prompt=echo)
+            echo = inputs["prompt_token_ids"].copy()
+        yield delta([9, 3], prompt=echo, finished=True, reason="length")
+
+    with pytest.raises(RuntimeError, match="Prompt changed"):
+        asyncio.run(collect_stream(SimpleNamespace(generate=generate), ids,
+                                   SimpleNamespace(max_tokens=4), "255-0", record_stream=False))
+    assert ids == [1, 2, 3]
 
 
 class Tokenizer:

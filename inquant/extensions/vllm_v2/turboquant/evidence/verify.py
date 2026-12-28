@@ -61,7 +61,8 @@ def verify_selection():
     return config
 
 
-def measure(config, details):
+def measurements(config):
+    """Return verified per-round medians and active KV bytes across all ranks."""
     rows = read_csv("measurements.csv")
     primary = [",".join(rows[0][:-2])]
     seconds, memory = {}, {}
@@ -81,14 +82,23 @@ def measure(config, details):
     # Cross-check the exact model, TP, round, method and five time fields for the primary pair.
     paired = ("\n".join(primary) + "\n").encode("utf-8")
     require(sha256(paired).hexdigest() == PRIMARY_SHA256, "Primary timing pair mismatch")
+    active_bytes = {(name, method): pair[0] * config[name][0] for (name, method), pair in memory.items()}
+    return seconds, active_bytes
+
+
+def round_changes(seconds, name):
+    return {method: [change(seconds[name, r, IQ], seconds[name, r, method]) for r in ROUNDS]
+            for method in (BF, T4, T3)}
+
+
+def measure(config, details):
+    seconds, _ = measurements(config)
     print("End-to-end time change (%), negative is faster")
     print("model,TQ4_h1,TQ4_h2,TQ4_o1,TQ4_o2,TQ4_mean,TQ3_mean")
     averages = []
     bf16_means = []
     for name in MODELS:
-        changes = {}
-        for method in (BF, T4, T3):
-            changes[method] = [change(seconds[name, r, IQ], seconds[name, r, method]) for r in ROUNDS]
+        changes = round_changes(seconds, name)
         pair = mean(changes[T4]), mean(changes[T3])
         averages.append(pair)
         bf16_means.append(mean(changes[BF]))

@@ -1,3 +1,5 @@
+import pytest
+
 from inquant.evaluation import grade, gsm_number, last_boxed
 
 
@@ -47,16 +49,41 @@ def test_gsm8k_official_targets_and_unboxed_predictions():
     assert gsm_number(r"\boxed{-\$82,000}") == -82000
 
 
-def test_gsm8k_resume_cannot_reuse_legacy_grades():
-    import pytest
+@pytest.mark.parametrize(("answer", "value"), [
+    (r"\$118{,}000", 118000), (r"14,\!400", 14400), ("€77", 77),
+    (r"-€1{,}234{,}567", -1234567), (r"1,\!234,\!567", 1234567),
+])
+def test_gsm8k_thousands_and_currency(answer, value):
+    prediction = r"Final Answer: \boxed{" + answer + "}"
+    assert grade("gsm8k", prediction, str(value), finish_reason="stop")
+    assert not grade("gsm8k", prediction, str(value), finish_reason="length")
+    assert gsm_number(prediction[:-1]) is None
+
+
+@pytest.mark.parametrize("answer", [
+    r"1{,}2", r"1234{,}567", r"5,\!123,\!45", r"13{,}000 people",
+    r"1,000{,}500", r"12{,}000,\!000", r"2{,}000 + 3", r"11{,}000.5",
+    r"11{,}000,000", r"1,\!000 2", "€77 €78", "€€77", "€$77", r"77^\circ",
+])
+def test_gsm8k_rejects_malformed_or_ambiguous_final_box(answer):
+    assert gsm_number(r"\boxed{77} then \boxed{" + answer + "}") is None
+
+
+def test_gsm8k_grouped_wrong_value_still_fails():
+    assert gsm_number(r"\boxed{160{,}000}") == 160000
+    assert not grade("gsm8k", r"\boxed{160{,}000}", "162000")
+
+
+@pytest.mark.parametrize("legacy", ["explicit-boxed-gsm8k+math-verify-0.8.0", "gsm8k-boxed-v2"])
+def test_gsm8k_resume_cannot_reuse_legacy_grades(legacy):
     from inquant.benchmarks import grading_protocol, score_row, validate_resume_row
 
     row = {"dataset": "gsm8k", "answer": "3"}
     prediction = "#### Step 2\n" + r"\boxed{3}"
     assert score_row(row, prediction, finish_reason="eos") == 1
     assert score_row(row, prediction, finish_reason="length") == 0
-    assert grading_protocol(row) == "gsm8k-boxed-v2"
+    assert grading_protocol(row) == "gsm8k-boxed-v3"
     previous = {"status": "ok", "dataset_fingerprint": "test", "max_new_tokens": 100,
-                "grading": "explicit-boxed-gsm8k+math-verify-0.8.0"}
+                "grading": legacy}
     with pytest.raises(ValueError, match="grading protocol"):
         validate_resume_row(previous, row, "test", {"max_new_tokens": 100})
