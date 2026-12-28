@@ -1,0 +1,14 @@
+{
+  "model": null,
+  "revision": "main",
+  "dtype": "bfloat16",
+  "attention": "sdpa",
+  "compression_ratio": 0.5,
+  "max_new_tokens": 128,
+  "warmup_runs": 0,
+  "repeats": 1,
+  "fixed_output_length": true,
+  "local_files_only": true,
+  "rope_scaling": null,
+  "seed": 42
+}

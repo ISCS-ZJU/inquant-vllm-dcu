@@ -12,7 +12,7 @@ Hugging Face material retains the notice included with the original upstream lic
 
 ## Evaluation data
 
-GSM8K and MATH-500 are obtained from `openai/gsm8k` and `HuggingFaceH4/MATH-500`. RULER v1 workloads are generated using [NVIDIA/RULER](https://github.com/NVIDIA/RULER) at commit `c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a` under Apache-2.0. Paul Graham essays, SQuAD, HotpotQA and NLTK resources retain their respective terms.
+The DCU accuracy runs use the [GSM8K test split](https://github.com/openai/grade-school-math/tree/3101c7d5072418e28b9008a6636bde82a006892c) and [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500/tree/2343f79f3640c0f795bbf4e3234396cfe9266d0f). See the [source URLs and checksums](inquant/extensions/vllm_v2/QUALITY.md). The general Hugging Face exporter also supports `openai/gsm8k`. RULER v1 workloads are generated using [NVIDIA/RULER](https://github.com/NVIDIA/RULER) at commit `c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a` under Apache-2.0. Paul Graham essays, SQuAD, HotpotQA and NLTK resources retain their respective terms.
 
 The [LongBench results](inquant/extensions/vllm_v2/evidence/EVIDENCE.md#longbench) cover the Qasper and MuSiQue subsets of `zai-org/LongBench`.
 

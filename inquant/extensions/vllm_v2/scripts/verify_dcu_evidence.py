@@ -1,4 +1,8 @@
-"""Recompute the staged DCU results and check the local evidence inventory."""
+"""Check the historical DCU archive using its recorded grades (GSM8K: gsm_exact).
+
+Require at least 20/25 primary cells, all 15 core cells and all five 72B cells.
+For release results run recompute_delivery.py --check.
+"""
 
 import argparse
 from collections import defaultdict
@@ -23,6 +27,7 @@ P6 = "p6-qwen25-72b-2026-12-07"
 P6_CELLS = {"gsm8k": "gsm8k", "math500": "math500", "ruler_32k": "ruler", "input_32k": "capacity",
             "kvpress_space": "snapkv"}
 SIZES = {"gsm8k": 1319, "math500": 500}
+ARCHIVE_GRADING = {"gsm8k": "gsm_exact", "math500": "math_verify==0.8.0", "ruler": "ruler_v1"}
 CORE_MODELS = {"Qwen2.5-7B-Instruct", "Qwen2.5-32B-Instruct", "Qwen3-32B"}
 MODEL_NAMES = CORE_MODELS | {"Qwen3-8B", "Qwen3-14B"}
 
@@ -90,6 +95,7 @@ def verify_math(root):
             for task in summary["tasks"]:
                 grades = path.parent / f"quality-{task}.json"
                 data = load(grades)
+                require(data.get("grading") == ARCHIVE_GRADING[task], f"Unexpected archived grader: {grades}")
                 rows = data["paired_results"]
                 model = data["model"]
                 count = SIZES[task]
@@ -275,6 +281,7 @@ def verify_72b_workload(report, stages, input_tokens, output_tokens, measured):
 
 def verify_72b_quality(report):
     stage = report["stage"]
+    require(report.get("grading") == ARCHIVE_GRADING[stage], f"Unexpected 72B archived grader: {stage}")
     groups = defaultdict(list)
     pairs = report["paired_results"]
     require(len(pairs) == report["paired_examples"] == (1000 if stage == "ruler" else SIZES[stage])
@@ -408,7 +415,9 @@ def verify(root):
         cells.update({"ruler_32k": ruler[model]["passed"], "input_32k": e2e[model]["input_32k_passed"],
                       "kvpress_space": space[model]["passed"]})
         matrix[model] = cells
-    return {"release": release, "math": math, "math_raw_archives": math_archives,
+    return {"scope": "historical_archive", "grading": ARCHIVE_GRADING,
+            "release_check": "recompute_delivery.py --check",
+            "release": release, "math": math, "math_raw_archives": math_archives,
             "ruler": ruler, "formal_latency": e2e, "snapkv": space,
             "matrix": matrix, "formal_cells_passed": sum(sum(c.values()) for c in matrix.values()),
             "formal_cells_total": sum(len(c) for c in matrix.values()),
@@ -471,13 +480,18 @@ def main():
     root = args.root.resolve()
     if not root.is_dir():
         parser.error(f"Experiment archive not found at {root}. Supply --root for the full archive, "
-                     "or run recompute_delivery.py for the numeric evidence shipped with the repository.")
+                     "or run recompute_delivery.py --check for the numeric evidence shipped with the repository.")
     try:
         report = verify(root)
         acceptance = report["qwen25_72b"]["acceptance"]
         require(isinstance(acceptance, dict) and acceptance.keys() == P6_CELLS.keys()
                 and all(isinstance(value, bool) for value in acceptance.values()),
                 "Incomplete or invalid 72B acceptance results")
+        primary, core = report["formal_cells_passed"], report["core_cells_passed"]
+        require(report["formal_cells_total"] == 25 and report["core_cells_total"] == 15
+                and type(primary) is int and type(core) is int
+                and 0 <= core <= 15 and 0 <= primary - core <= 10,
+                "Incomplete or invalid primary or core results")
     except (ValueError, KeyError, OSError) as error:
         parser.exit(1, f"Evidence verification failed: {error}\n")
     if args.write_inventory:
@@ -489,8 +503,13 @@ def main():
         args.write_report.write_bytes(data)
     print(data.decode(), end="")
     failed = [name for name, passed in acceptance.items() if not passed]
+    failures = []
+    if primary < 20 or core != 15:
+        failures.append(f"Historical acceptance failed: primary {primary}/25 (need 20), core {core}/15 (need 15)")
     if failed:
-        parser.exit(1, f"72B acceptance failed: {', '.join(failed)}\n")
+        failures.append(f"72B acceptance failed: {', '.join(failed)}")
+    if failures:
+        parser.exit(1, "\n".join(failures) + "\n")
 
 
 if __name__ == "__main__":

@@ -185,6 +185,11 @@ def check_comparisons(means, fixed_range, seconds, active):
                 f"InQuant_DCU 的 32K 单请求端到端耗时相对 TurboQuant 4-bit NC（TQ4）平均降低 {reductions[T4]}，"
                 f"相对 TurboQuant 3-bit NC（TQ3）平均降低 {reductions[T3]}")
 
+    check_notes(DETAIL, "## 计时与参数",
+                "使用 15483、62049、79315、43826、96702 五个口令",
+                "h1、h2 使用 28471、96135、35708、71624、53089",
+                "o1、o2 交替使用 87264、31957。两组口令均未参与本次选参")
+
     model = "Qwen2.5-7B-Instruct"
     iq, tq4 = (active[model, key] for key in (IQ, T4))
     check_notes(DETAIL, "## 32K KV 占用", "单位为 MiB",

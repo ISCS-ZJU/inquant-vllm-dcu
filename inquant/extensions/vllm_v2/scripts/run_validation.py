@@ -559,6 +559,36 @@ def allocator_peak(before, after):
     }
 
 
+async def collect_final(engine, ids, params, trial):
+    """Require one FINAL_ONLY response for the exact prompt submitted by this caller."""
+    snapshot = tuple(ids)
+    inputs = {"prompt_token_ids": list(snapshot)}
+
+    def check_prompt(tokens):
+        if (not isinstance(tokens, (list, tuple)) or tuple(tokens) != snapshot
+                or any(type(token) is not int for token in tokens)):
+            raise RuntimeError(f"Prompt changed or missing for {trial}")
+
+    final = None
+    async for update in engine.generate(inputs, params, trial):
+        if final is not None or getattr(update, "finished", None) is not True:
+            raise RuntimeError(f"Expected one final response for {trial}")
+        if getattr(update, "request_id", None) != trial:
+            raise RuntimeError(f"Unexpected response ID for {trial}")
+        check_prompt(getattr(update, "prompt_token_ids", None))
+        outputs = getattr(update, "outputs", None)
+        if not isinstance(outputs, (list, tuple)) or len(outputs) != 1:
+            raise RuntimeError(f"Expected one output sequence for {trial}")
+        index = getattr(outputs[0], "index", None)
+        if type(index) is not int or index != 0:
+            raise RuntimeError(f"Unexpected output index for {trial}")
+        final = update
+    if final is None:
+        raise RuntimeError(f"Missing response for {trial}")
+    check_prompt(inputs.get("prompt_token_ids"))
+    return final
+
+
 async def collect_stream(engine, ids, params, trial, *, record_stream):
     """Collect a single-sequence DELTA stream for one fixed-length request."""
     # Keep the original prompt private so an adapter cannot change the expected input.

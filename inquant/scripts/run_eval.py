@@ -17,6 +17,8 @@ from inquant.evaluation import fingerprint, read_jsonl
 from inquant.benchmarks import (generation_budget, grading_protocol, score_row,
                                 tokenizer_fingerprint, validate_resume_row)
 
+SNAPKV_WINDOW = 64
+
 
 def cache_bytes(cache):
     if hasattr(cache, "nbytes"):
@@ -70,6 +72,71 @@ def snapkv_skip_reason(input_length, window_size, compression_ratio):
     return None
 
 
+def validate_measurement(record, config):
+    """Check the generated sequence and both cache snapshots before counting a request."""
+    repeat = record.get("repeat")
+    if type(repeat) is not int or not 0 <= repeat < config["repeats"]:
+        raise ValueError("Invalid SnapKV repeat index")
+    n, budget = record.get("generated_tokens"), record.get("max_new_tokens")
+    ids = record.get("generated_token_ids")
+    arch = record.get("model_architecture")
+    fields = ("vocab_size", "head_dim", "num_hidden_layers", "num_key_value_heads")
+    if not isinstance(arch, dict) or any(type(arch.get(k)) is not int or arch[k] <= 0 for k in fields):
+        raise ValueError("Invalid SnapKV model geometry")
+    if (type(n) is not int or type(budget) is not int or not 1 <= n <= budget <= config["max_new_tokens"]
+            or not isinstance(ids, list) or len(ids) != n
+            or any(type(i) is not int or not 0 <= i < arch["vocab_size"] for i in ids)):
+        raise ValueError("Invalid SnapKV generated tokens")
+    fixed, reason = config["fixed_output_length"], record.get("finish_reason")
+    if fixed:
+        valid_stop = n == budget and reason == "fixed_length"
+    else:
+        valid_stop = reason == "eos" or (reason == "length" and n == budget)
+    if record.get("fixed_output_length") is not fixed or not valid_stop:
+        raise ValueError("SnapKV output length does not match the stopping rule")
+    length = record.get("input_tokens")
+    if type(length) is not int or length < 1:
+        raise ValueError("Invalid SnapKV input length")
+    ratio = config["compression_ratio"]
+    skip = snapkv_skip_reason(length, SNAPKV_WINDOW, ratio)
+    if (record.get("press_skipped_short_prompt") is not (skip is not None)
+            or record.get("press_skip_reason") != skip):
+        raise ValueError("SnapKV compression status does not match the prompt budget")
+    retained = length if skip else int(length * (1 - ratio))
+    heads, width = arch["num_key_value_heads"], arch["head_dim"]
+    placements = []
+    for stage, tokens in (("prefill", retained), ("final", retained + n - 1)):
+        stats = record.get(f"{stage}_cache_stats")
+        layers = stats.get("layers") if isinstance(stats, dict) else None
+        if not isinstance(layers, list) or len(layers) != arch["num_hidden_layers"]:
+            raise ValueError(f"Missing SnapKV {stage} layers")
+        layer_bytes = tokens * heads * width * 2 * 2  # K and V, two bytes per BF16 element
+        devices = []
+        for i, layer in enumerate(layers):
+            if (not isinstance(layer, dict)
+                    or any(type(layer.get(k)) is not int for k in ("layer", "retained_tokens", "effective_kv_bytes"))
+                    or layer["layer"] != i
+                    or layer.get("shape") != [1, heads, tokens, width]
+                    or any(type(d) is not int for d in layer["shape"])
+                    or layer.get("key_dtype") != "torch.bfloat16" or layer.get("value_dtype") != "torch.bfloat16"
+                    or layer.get("retained_tokens") != tokens or layer.get("effective_kv_bytes") != layer_bytes
+                    or layer.get("device") not in record["kv_devices"]):
+                raise ValueError(f"Invalid SnapKV {stage} cache at layer {i}")
+            devices.append(layer["device"])
+        if set(devices) != set(record["kv_devices"]) or (placements and devices != placements):
+            raise ValueError(f"Inconsistent SnapKV {stage} layer placement")
+        placements = devices
+        effective = len(layers) * layer_bytes
+        allocated = stats.get("allocated_kv_storage_bytes")
+        if (type(stats.get("effective_kv_bytes")) is not int or stats["effective_kv_bytes"] != effective
+                or type(allocated) is not int or type(record.get(f"{stage}_kv_bytes")) is not int
+                or allocated < effective or record.get(f"{stage}_kv_bytes") != allocated):
+            raise ValueError(f"Inconsistent SnapKV {stage} byte counts")
+    if (type(record.get("kv_cache_bytes")) is not int
+            or record["kv_cache_bytes"] != max(record["prefill_kv_bytes"], record["final_kv_bytes"])):
+        raise ValueError("Inconsistent SnapKV cache storage")
+
+
 def parse_workload():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "configs/qwen2.5_7b.json")
@@ -90,6 +157,8 @@ def parse_workload():
         config["model"] = args.model
     if args.compression_ratio is not None:
         config["compression_ratio"] = args.compression_ratio
+    if not config.get("model"):
+        p.error("Pass --model /path/to/model for this preset")
     rows = read_jsonl(args.data)
     if args.limit is not None:
         if args.limit < 1:
@@ -101,8 +170,14 @@ def parse_workload():
         p.error("Duplicate dataset IDs")
     if config["max_new_tokens"] < 1 or config["warmup_runs"] < 0 or config["repeats"] < 1:
         p.error("Invalid generation/repetition configuration")
+    local_config = Path(config["model"]) / "config.json"
+    context = None
+    if local_config.is_file() and not config.get("rope_scaling"):
+        context = json.loads(local_config.read_bytes()).get("max_position_embeddings")
     for row in rows:
-        generation_budget(row, config)
+        budget = generation_budget(row, config)
+        if context and "input_ids" in row and len(row["input_ids"]) + budget > context:
+            p.error("Input + output exceeds the local model context window")
     return args, config, rows
 
 
@@ -115,15 +190,22 @@ def write_results(args, config, rows, metadata, data_hash, check_implementation,
         for previous in read_jsonl(path):
             if previous.get("config") != config or previous.get("method") != args.method:
                 raise ValueError("Resume file was generated with a different method/configuration")
-            for key in ("model_revision", "model_repo", "model_architecture", "software", "device_name"):
-                if previous.get(key) != metadata[key]:
+            for key in ("model_revision", "model_repo", "model_architecture", "model_config_sha256",
+                        "software", "device_name", "kv_devices", "device_map", "device_type",
+                        "model", "backend", "dtype", "attention", "batch_size", "warmup_runs"):
+                if previous.get(key) != metadata.get(key):
                     raise ValueError(f"Resume identity mismatch: {key}")
             pair = (previous["dataset"], previous["id"])
-            if pair not in allowed or previous["repeat"] >= config["repeats"]:
+            if pair not in allowed:
                 raise ValueError("Resume file contains samples outside this run")
             if check_implementation and previous.get('implementation_fingerprint') != metadata['implementation_fingerprint']:
                 raise ValueError('Resume implementation fingerprint mismatch')
-            validate_resume_row(previous, allowed[pair], data_hash, config)
+            row = allowed[pair]
+            validate_resume_row(previous, row, data_hash, config)
+            if (previous.get("answer") != row["answer"]
+                    or ("input_ids" in row and previous.get("input_tokens") != len(row["input_ids"]))):
+                raise ValueError("Resume input length or reference answer mismatch")
+            validate_measurement(previous, config)
             key = (*pair, previous["repeat"])
             if key in completed:
                 raise ValueError("Resume file has duplicate records")
@@ -141,6 +223,7 @@ def write_results(args, config, rows, metadata, data_hash, check_implementation,
                     continue
                 result = generate(row)
                 result["repeat"] = repeat
+                validate_measurement(result, config)
                 target.write(json.dumps(result, ensure_ascii=False) + "\n")
                 target.flush()
                 print(json.dumps({k: result[k] for k in ("method", "dataset", "id", "repeat", "correct", "e2e_s", "kv_cache_bytes")}), flush=True)
@@ -161,6 +244,8 @@ def main():
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable: no GPU measurements will be produced")
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     devices = [device]
     if args.shard_snapkv:
         if device.type != "cuda" or torch.cuda.device_count() < 2:
@@ -179,7 +264,7 @@ def main():
         raise RuntimeError("The DCU SnapKV comparison requires kvpress==0.2.0")
     from kvpress import SnapKVPress
 
-    press = SnapKVPress(compression_ratio=config["compression_ratio"])
+    press = SnapKVPress(compression_ratio=config["compression_ratio"], window_size=SNAPKV_WINDOW)
     torch.manual_seed(config["seed"])
     load_options = {"revision": config["revision"],
                     "local_files_only": config.get("local_files_only", False)}
@@ -220,9 +305,15 @@ def main():
         "production_backend": False,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "model_repo": config["model"],
+        "kv_devices": [str(target) for target in devices],
         "model_architecture": {key: getattr(hf_config, key) for key in
                                ("hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "vocab_size")},
     }
+    metadata["model_architecture"]["head_dim"] = (getattr(hf_config, "head_dim", None)
+                                                  or hf_config.hidden_size // hf_config.num_attention_heads)
+    config_path = Path(config["model"]) / "config.json"
+    if config_path.is_file():
+        metadata["model_config_sha256"] = hashlib.sha256(config_path.read_bytes()).hexdigest()
     if args.shard_snapkv:
         metadata["device_map"] = model.hf_device_map
     if prepared_tokenizer_hashes:

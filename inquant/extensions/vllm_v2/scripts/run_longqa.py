@@ -11,16 +11,20 @@ import string
 from zipfile import ZipFile
 
 from compare_validation import worker_caches
+from run_quality import checked_prediction
 from run_validation import (
     INQUANT_DCU,
     add_mode_argument,
     allocator_peak,
+    collect_final,
     configure_runtime,
     create_engine,
     method_label,
     parse_borrow_pairs,
+    passkey_stops,
     runtime_versions,
     tensor_parallel_shape,
+    token_vocabulary,
     validate_rank_caches,
     validate_rank_probes,
     write_result,
@@ -34,6 +38,8 @@ MAX_OUTPUT = 128
 MAX_INPUT = 32768 - MAX_OUTPUT
 MIN_INPUT = 4096
 SEED = 741
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
+SAMPLE_FIELDS = ("id", "dataset", "document_sha256", "prompt_sha256", "answers")
 
 
 def digest(value):
@@ -126,7 +132,7 @@ def prepare(args):
                      "min_input": MIN_INPUT, "max_input": MAX_INPUT, "max_output": MAX_OUTPUT,
                      "seed": SEED, **selection, "sample_counts": counts,
                      "tokenizer_sha256": {name: digest((args.model / name).read_bytes())
-                                          for name in ("tokenizer.json", "tokenizer_config.json")}},
+                                          for name in TOKENIZER_FILES}},
         "samples": samples,
     })
     for task in TASKS:
@@ -134,44 +140,56 @@ def prepare(args):
         print(task, len(lengths), min(lengths), max(lengths))
 
 
-def read_prepared(args):
-    blob = args.prepared.read_bytes()
+def read_prepared(path, model):
+    from transformers import AutoTokenizer
+
+    blob = path.read_bytes()
     prepared = json.loads(blob)
-    for name, expected in prepared["protocol"]["tokenizer_sha256"].items():
-        if digest((args.model / name).read_bytes()) != expected:
-            raise ValueError(f"Tokenizer does not match the frozen prompts: {name}")
-    if any(digest(json.dumps(row["input_ids"]).encode()) != row["prompt_sha256"] for row in prepared["samples"]):
+    samples, protocol = prepared["samples"], prepared["protocol"]
+    if protocol["tokenizer_sha256"] != {name: digest((model / name).read_bytes()) for name in TOKENIZER_FILES}:
+        raise ValueError("Tokenizer does not match the frozen prompts")
+    counts = Counter(row["dataset"] for row in samples)
+    if (not samples or counts != protocol["sample_counts"] or protocol["max_output"] != MAX_OUTPUT
+            or len({row["id"] for row in samples}) != len(samples)):
+        raise ValueError("Incomplete or duplicate QA samples")
+    if any(digest(json.dumps(row["input_ids"]).encode()) != row["prompt_sha256"] for row in samples):
         raise ValueError("Prepared token IDs do not match the sample hashes")
-    return blob, prepared
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    return blob, prepared, tokenizer
 
 
-async def generate_qa_requests(engine, samples):
+def decode_answer(row, tokenizer, vocabulary):
+    return checked_prediction({"slot": row["id"], "max_new_tokens": MAX_OUTPUT,
+                               "output_token_ids": row["token_ids"], "finish_reason": row["finish_reason"],
+                               "prediction": row["prediction"]}, tokenizer, vocabulary)
+
+
+async def generate_qa_requests(engine, samples, tokenizer):
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
-    params = SamplingParams(temperature=0, max_tokens=MAX_OUTPUT, output_kind=RequestOutputKind.FINAL_ONLY)
+    params = SamplingParams(temperature=0, max_tokens=MAX_OUTPUT, stop_token_ids=passkey_stops(tokenizer, {}),
+                            output_kind=RequestOutputKind.FINAL_ONLY)
+    vocabulary = token_vocabulary(tokenizer)
     results = []
     for sample in samples:
         print(f"LONGQA_BEGIN {sample['id']} {len(sample['input_ids'])}", flush=True)
-        output = None
-        async for update in engine.generate({"prompt_token_ids": sample["input_ids"]}, params, sample["id"]):
-            output = update
-        if output is None or not output.finished or len(output.outputs) != 1:
-            raise RuntimeError(f"Missing completed response for {sample['id']}")
-        answer = output.outputs[0]
-        if len(answer.token_ids) > MAX_OUTPUT:
-            raise RuntimeError(f"Invalid output length for {sample['id']}")
-        row = {key: sample[key] for key in ("id", "dataset", "document_sha256", "prompt_sha256", "answers")}
-        row.update(input_tokens=len(sample["input_ids"]), prediction=answer.text,
-                   token_ids=list(answer.token_ids), finish_reason=answer.finish_reason,
-                   score=answer_f1(answer.text, sample["answers"]))
+        response = await collect_final(engine, sample["input_ids"], params, sample["id"])
+        answer, = response.outputs
+        row = {key: sample[key] for key in SAMPLE_FIELDS}
+        row.update(request_id=response.request_id,
+                   response_prompt_sha256=digest(json.dumps(response.prompt_token_ids).encode()),
+                   input_tokens=len(sample["input_ids"]), prediction=answer.text,
+                   token_ids=list(answer.token_ids), finish_reason=answer.finish_reason)
+        row["prediction"] = decode_answer(row, tokenizer, vocabulary)
+        row["score"] = answer_f1(row["prediction"], sample["answers"])
         results.append(row)
         print(f"LONGQA_END {sample['id']} {row['score']:.6f}", flush=True)
     return results
 
 
 async def evaluate(args):
-    blob, prepared = read_prepared(args)
+    blob, prepared, tokenizer = read_prepared(args.prepared, args.model)
     samples = prepared["samples"]
     max_len = max(len(sample["input_ids"]) for sample in samples) + MAX_OUTPUT
     protocol = prepared["protocol"]
@@ -195,7 +213,7 @@ async def evaluate(args):
         peaks = None
         if getattr(args, "borrow_pairs", 16) == "adaptive":
             memory_before = await engine.collective_rpc("inquant_v2_memory_snapshot", args=(True,))
-        results = await generate_qa_requests(engine, samples)
+        results = await generate_qa_requests(engine, samples, tokenizer)
         if getattr(args, "borrow_pairs", 16) == "adaptive":
             memory_after = await engine.collective_rpc("inquant_v2_memory_snapshot")
             if len(memory_before) != tp or len(memory_after) != tp:
@@ -218,11 +236,15 @@ async def evaluate(args):
     return result
 
 
-def summarize(root):
+def summarize(root, *, model=None, prepared=None):
     runs = {mode: json.loads((root / f"{mode}.json").read_text(encoding="utf-8")) for mode in MODES}
     baseline = runs["bf16"]
     reference = runs["reference"]
-    ids = ("id", "dataset", "document_sha256", "prompt_sha256", "input_tokens", "answers")
+    blob, data, tokenizer = read_prepared(prepared or Path(baseline["config"]["prepared"]),
+                                          model or Path(baseline["config"]["model"]))
+    if set(data["protocol"]["sample_counts"]) != set(TASKS):
+        raise ValueError("Expected NarrativeQA and Qasper for this pilot summary")
+    vocabulary = token_vocabulary(tokenizer)
     layout = ("page_bytes", "page_payload_bytes", "page_metadata_bytes", "exact_bf16_reserved_bytes")
     reference_storage = [(cache["pool_reserved_bytes"], [[row[key] for key in layout] for row in cache["layers"]])
                          for cache in worker_caches(reference)]
@@ -230,13 +252,16 @@ def summarize(root):
         if (run["config"]["mode"] != mode or run["versions"] != baseline["versions"]
                 or run.get("ranks") != baseline.get("ranks")
                 or run["config"]["kv_cache_memory_bytes"] != baseline["config"]["kv_cache_memory_bytes"]
-                or run["prepared_sha256"] != baseline["prepared_sha256"] or run["protocol"] != baseline["protocol"]
-                or Counter(row["dataset"] for row in run["requests"]) != run["protocol"]["sample_counts"]
-                or [[row[key] for key in ids] for row in run["requests"]]
-                != [[row[key] for key in ids] for row in baseline["requests"]]):
+                or run["prepared_sha256"] != digest(blob) or run["protocol"] != data["protocol"]):
             raise ValueError(f"Mismatched QA inputs or runtime for {mode}")
-        if any(row["score"] != answer_f1(row["prediction"], row["answers"]) for row in run["requests"]):
-            raise ValueError(f"Score did not reproduce for {mode}")
+        for sample, row in zip(data["samples"], run["requests"], strict=True):
+            if (any(row[key] != sample[key] for key in SAMPLE_FIELDS)
+                    or row["input_tokens"] != len(sample["input_ids"]) or row.get("request_id") != sample["id"]
+                    or row.get("response_prompt_sha256") != sample["prompt_sha256"]):
+                raise ValueError(f"Mismatched QA response for {mode}: {sample['id']}")
+            prediction = decode_answer(row, tokenizer, vocabulary)
+            if row["score"] != answer_f1(prediction, sample["answers"]):
+                raise ValueError(f"Score did not reproduce for {mode}: {sample['id']}")
         if mode != "bf16":
             storage = [(cache["pool_reserved_bytes"], [[row[key] for key in layout] for row in cache["layers"]])
                        for cache in worker_caches(run)]
@@ -283,13 +308,15 @@ def main():
     run.add_argument("--output", type=Path, required=True)
     report = commands.add_parser("summary")
     report.add_argument("results", type=Path)
+    report.add_argument("--model", type=Path, help="Tokenizer directory if the checkpoint moved")
+    report.add_argument("--prepared", type=Path, help="Original prepared file if the inputs moved")
     args = parser.parse_args()
     if args.command == "prepare":
         if args.per_task < 1 or (args.total_samples is not None and args.total_samples < len(TASKS)):
             parser.error("Each task needs at least one sample")
         prepare(args)
     elif args.command == "summary":
-        summarize(args.results)
+        summarize(args.results, model=args.model, prepared=args.prepared)
     else:
         if args.tensor_parallel_size < 1 or args.kv_cache_memory_bytes < 1:
             parser.error("Use a positive tensor parallel size and KV cache budget")

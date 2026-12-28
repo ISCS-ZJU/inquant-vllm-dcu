@@ -7,7 +7,7 @@ from pathlib import Path
 
 from inquant_vllm_v2.report import MemoryReporter
 from run_validation import (
-    add_mode_argument, configure_runtime, create_engine, make_prompt, runtime_versions, tensor_parallel_shape,
+    add_mode_argument, collect_final, configure_runtime, create_engine, make_prompt, runtime_versions, tensor_parallel_shape,
     passkey_result, passkey_stops, start_counters, validate_execution, validate_rank_caches, validate_rank_probes,
     write_result,
 )
@@ -34,6 +34,8 @@ async def check(args):
     from vllm.sampling_params import RequestOutputKind
 
     tp = args.tensor_parallel_size
+    if len(set(args.prompt_lengths)) != len(args.prompt_lengths):
+        raise ValueError("Use distinct prompt lengths to identify TP requests")
     shape = tensor_parallel_shape(args.model, tp)
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     model_config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))
@@ -53,19 +55,17 @@ async def check(args):
         for length in args.prompt_lengths:
             for key in (87264, 31957):
                 ids = make_prompt(tokenizer, length, key, non_thinking=non_thinking)
-                response = None
                 trial = f"tp-{length}-{key}"
                 print(f"TP_BEGIN {trial}", flush=True)
-                async for update in engine.generate({"prompt_token_ids": ids}, params, trial):
-                    response = update
-                if (response is None or not response.finished or len(response.outputs[0].token_ids) != 32
-                        or response.outputs[0].finish_reason != "length"):
+                response = await collect_final(engine, ids, params, trial)
+                output, = response.outputs
+                tokens = list(output.token_ids)
+                if len(tokens) != 32 or output.finish_reason != "length":
                     raise RuntimeError(f"Incomplete request for {trial}")
-                output = response.outputs[0]
-                rows.append({"key": key, "prompt_tokens": length, "output_tokens": len(output.token_ids),
-                             **passkey_result(tokenizer, output.token_ids, stops, key),
+                rows.append({"request_id": response.request_id, "key": key, "prompt_tokens": length,
+                             "output_tokens": len(tokens), **passkey_result(tokenizer, tokens, stops, key),
                              "prompt_sha256": hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
-                             "token_ids": list(output.token_ids), "text": output.text})
+                             "token_ids": tokens, "text": tokenizer.decode(tokens, skip_special_tokens=True)})
                 print(f"TP_END {trial} {rows[-1]['correct']}", flush=True)
         reports = await engine.collective_rpc("inquant_v2_report")
         validate_rank_caches(reports, args, shape)

@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 from inquant.benchmarks import RULER_REVISION, RULER_TASKS, tokenizer_fingerprint
 from inquant.evaluation import EXPECTED_SIZES, fingerprint, gsm_number
@@ -215,6 +216,30 @@ def validate_prepared(prepared):
     return full
 
 
+def matches_ruler_tokenizer(tokenizer, model, expected):
+    """Match the CPU manifest even when Transformers 5 omits one special-token map entry."""
+    if tokenizer_fingerprint(tokenizer) == expected:
+        return True
+
+    # The caller verified tokenizer_config.json against the prepared file hashes.
+    # Transformers 4 includes this list (and its ordering) in special_tokens_map.
+    special = tokenizer.special_tokens_map
+    if set(special) != {"eos_token", "pad_token"}:
+        return False
+    config = json.loads((model / "tokenizer_config.json").read_bytes())
+    extra = config.get("additional_special_tokens")
+    if not isinstance(extra, list) or not extra or not all(isinstance(t, str) for t in extra):
+        return False
+    tokens = list(dict.fromkeys([special["eos_token"], special["pad_token"], *extra]))
+    vocab = tokenizer.get_vocab()
+    if (tokens != tokenizer.all_special_tokens or any(t not in vocab for t in tokens)
+            or [vocab[t] for t in tokens] != tokenizer.all_special_ids):
+        return False
+    view = SimpleNamespace(get_vocab=lambda: vocab, chat_template=tokenizer.chat_template,
+                           special_tokens_map={**special, "additional_special_tokens": extra})
+    return tokenizer_fingerprint(view) == expected
+
+
 def quality_tokenizer(prepared, model=None):
     """Check the checkpoint and replay prepared prompts without loading model weights."""
     from transformers import AutoTokenizer
@@ -233,7 +258,8 @@ def quality_tokenizer(prepared, model=None):
     recorded = prepared.get("tokenizer_identity")
     if recorded is not None and any(recorded[k] != identity[k] for k in ("files", "chat_template_sha256")):
         raise ValueError("The prepared tokenizer or active chat template changed")
-    if prepared["dataset"] == "ruler_v1" and prepared["source"]["tokenizer_fingerprint"] != tokenizer_fingerprint(tokenizer):
+    if prepared["dataset"] == "ruler_v1" and not matches_ruler_tokenizer(
+            tokenizer, model, prepared["source"]["tokenizer_fingerprint"]):
         raise ValueError("Unexpected RULER tokenizer")
     vocabulary = token_vocabulary(tokenizer)
     for row in prepared["samples"]:

@@ -84,7 +84,8 @@ def test_invalid_acceptance_exits_before_writing_report(tmp_path, monkeypatch, c
 def test_complete_72b_report_preserves_verdict_and_sets_exit_status(tmp_path, monkeypatch, capsys, passed):
     import verify_dcu_evidence as evidence
 
-    data = {"qwen25_72b": {"acceptance": {**PASSED, "ruler_32k": passed}}}
+    data = {"formal_cells_passed": 25, "formal_cells_total": 25, "core_cells_passed": 15,
+            "core_cells_total": 15, "qwen25_72b": {"acceptance": {**PASSED, "ruler_32k": passed}}}
     monkeypatch.setattr(sys, "argv", ["verify", "--root", str(tmp_path)])
     monkeypatch.setattr(evidence, "verify", lambda root: data)
     if passed:
@@ -96,6 +97,25 @@ def test_complete_72b_report_preserves_verdict_and_sets_exit_status(tmp_path, mo
     output = capsys.readouterr()
     assert json.loads(output.out) == data
     assert ("72B acceptance failed: ruler_32k" in output.err) == (not passed)
+
+
+@pytest.mark.parametrize("primary,core,ok", [(25, 15, True), (20, 15, True), (19, 15, False), (24, 14, False)])
+def test_archived_primary_and_core_gates(tmp_path, monkeypatch, capsys, primary, core, ok):
+    import verify_dcu_evidence as evidence
+
+    report = {"formal_cells_passed": primary, "formal_cells_total": 25, "core_cells_passed": core,
+              "core_cells_total": 15, "qwen25_72b": {"acceptance": PASSED}}
+    monkeypatch.setattr(sys, "argv", ["verify", "--root", str(tmp_path)])
+    monkeypatch.setattr(evidence, "verify", lambda root: report)
+    if ok:
+        evidence.main()
+    else:
+        with pytest.raises(SystemExit) as error:
+            evidence.main()
+        assert error.value.code == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out) == report
+    assert ("Historical acceptance failed" in output.err) == (not ok)
 
 
 def test_seal_batch_pages_does_not_leak_between_runs(monkeypatch):

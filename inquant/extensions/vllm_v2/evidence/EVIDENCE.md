@@ -7,7 +7,7 @@
 在仓库根目录运行以下命令。复算使用 Python 3.10 或更高版本的标准库，无需 DCU 和模型权重。
 
 ```bash
-python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
+python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py --check
 ```
 
 加上 `--check` 时，若配对检查未达标或 32K 计时请求无效，脚本会返回非零退出码。该检查不对耗时降幅设定阈值。

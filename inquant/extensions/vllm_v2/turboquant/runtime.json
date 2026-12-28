@@ -100,8 +100,8 @@
     "inquant_vllm_v2/report.py": "bdfa438ecb21fcf14565526a4cac7ca862cbcf4bdba463021de0a26b0d516a1a"
   },
   "scripts_sha256": {
-    "check_tensor_parallel.py": "4877390aa0bcf4f943167124f614891846059094ee0a78d5c9f11d4f3d43694a",
-    "run_validation.py": "533e068428812b7a6c28206cb4c567d243d744b5b66792bab3eaa17d3d02daba",
+    "check_tensor_parallel.py": "d235004538bfaf0fe29769cc1b6b002682b76aca46f5eb1218f0bc2f59cf3104",
+    "run_validation.py": "1b5887753c29a4251b1931213fc4a75f26c55b084632b0838ef90d31740f06ef",
     "compare_validation.py": "77cc00d82ffd5bb0c22f67b0a79a40953d950ebba9f61eda5d0864354889c5fd"
   },
   "prompt_sha256": {

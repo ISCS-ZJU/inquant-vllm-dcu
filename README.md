@@ -11,7 +11,9 @@ InQuant_DCU 通过海光插件接入 vLLM Model Runner V2，在海光 BW gfx936 
 
 ## 安装和检查
 
-在海光 DCU 上运行时，请先安装驱动、DTK、配套的 PyTorch 与 Triton、OpenDAS vLLM 和海光插件。安装命令使用 `--no-deps`，保留海光环境中的软件包。实测环境为 Ubuntu 22.04.5 LTS、Python 3.12.12、DTK 26.10 和 OpenDAS vLLM 0.28.1，完整版本号见[运行环境](inquant/extensions/vllm_v2/runtime-lock.json)。以下命令均在仓库根目录执行。
+在海光 DCU 上运行时，请先安装驱动、DTK、配套的 PyTorch 与 Triton、OpenDAS vLLM 和海光插件。安装命令使用 `--no-deps`，保留海光环境中的软件包。实测环境为 Ubuntu 22.04.5 LTS、Python 3.12.12、DTK 26.10、OpenDAS vLLM 0.28.1、Transformers 5.23.0 和 tokenizers 0.23.3。驱动及计算框架的完整版本号见[运行环境](inquant/extensions/vllm_v2/runtime-lock.json)。以下命令均在仓库根目录执行。
+
+**请将推理与评测依赖分开安装。** DCU 推理环境只装下面两个本地包。CPU 测试、题目准备和判分另建虚拟环境。SnapKV 使用独立的 Transformers 环境。请勿在 vLLM 环境中安装这些额外依赖，它们会要求 Transformers 4.53.3。[环境和精度复现步骤](inquant/extensions/vllm_v2/QUALITY.md)
 
 ```bash
 python -m pip install --no-deps -e inquant -e inquant/extensions/vllm_v2
@@ -46,8 +48,11 @@ python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 CPU 回归测试覆盖参考计算、参数和数据校验。无加速卡时，依赖设备的用例会跳过。Linux CI 另用 `inquant[triton-check]` 离线编译 Triton 内核并通过 CPU 解释器测试归约。海光内核的编译和执行仍需在配套环境中验证。
 
 ```bash
-python -m pip install -e "inquant[test]" -e inquant/extensions/vllm_v2
-python -m pytest inquant/tests inquant/extensions/vllm_v2/tests inquant/extensions/vllm_v2/turboquant/test_protocol.py -q
+python3.12 -m venv .venv-test
+.venv-test/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+.venv-test/bin/python -m pip install -e "inquant[test]" -e inquant/extensions/vllm_v2
+.venv-test/bin/python -m pip check
+.venv-test/bin/python -m pytest inquant/tests inquant/extensions/vllm_v2/tests inquant/extensions/vllm_v2/turboquant/test_protocol.py -q
 ```
 
 ## 运行 32K 配对测试
@@ -71,7 +76,7 @@ python "$checks/run_validation.py" --mode InQuant_DCU --donor triton --donor-pol
 python "$checks/compare_validation.py" outputs/dcu/bf16.json outputs/dcu/InQuant_DCU.json
 ```
 
-多卡运行用 `--tensor-parallel-size` 指定并行度，KV 池预算按卡设置。复现 Qwen3-14B 时用 `--value-group-size 32`。需要下载权重时，先安装 `inquant[download]`，再用下载脚本的 `--repo`、`--revision`、`--destination` 和 `--manifest` 选定检查点并记录文件指纹。[模型下载脚本](inquant/scripts/download_model.py)
+多卡运行用 `--tensor-parallel-size` 指定并行度，KV 池预算按卡设置。复现 Qwen3-14B 时用 `--value-group-size 32`。六款模型的固定提交、下载命令与校验方法见[模型下载与验证](inquant/MODELS.md)。
 
 复测[结果表](#实验结果)中的 **TurboQuant 端到端耗时**时，在同一环境执行下方命令。两个入口都使用安装包内的 InQuant_DCU 算子。四轮计时按模型设置解码和封页参数，并用 `--share-adaptive-k` 与 `--check-k-by-layer` 启用共享 K 统计和逐层检查。以 Qwen2.5-7B 为例，上方配对测试每批封存 128 页，四轮计时每批封存 512 页。每次运行请指定新的输出目录。详见[运行参数与算子检查](inquant/extensions/vllm_v2/turboquant/README.md)。
 
@@ -98,21 +103,21 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py \
 - **[TurboQuant](https://arxiv.org/abs/2504.19874)** 用于量化 KV 缓存。主表采用 vLLM 的 [`turboquant_4bit_nc`](https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/quantization/turboquant/config/)。首尾各两层保留 BF16，其余层的 K 和 V 均量化为 4 位。NC 表示范数校正（Norm Correction），用于减小 K 向量量化后的长度偏差。[实验明细](inquant/extensions/vllm_v2/turboquant/evidence/README.md)还列出 3-bit NC 的结果和 RULER 分项成绩。
 - **32K KV 节省**按 `(1 − InQuant_DCU 有效 KV 字节数 / 对照方法有效 KV 字节数) × 100%` 计算。字节数取生成结束时各卡的[有效 KV 占用](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md#32k-有效-kv-占用)之和。[各方法的 KV 占用与计算示例](inquant/extensions/vllm_v2/turboquant/evidence/README.md#32k-kv-占用)
 - **[SnapKV](https://arxiv.org/abs/2404.14469)** 根据输入末尾观察窗口的注意力分数保留 50% 的预填充 token，按实际保留的 K/V 张量统计字节。本实验使用 Transformers 4.53.3 和 KVPress 0.2.0 运行 SnapKV，使用 vLLM 运行 InQuant_DCU。为避免把框架差异计入耗时对比，SnapKV 仅参与 KV 空间比较。
-- **32K 端到端耗时**使用合成口令检索请求，输入 32,640 个 token，生成 128 个 token。对每轮的两组耗时中位数计算相对变化，先对四轮、再对六款模型等权平均。InQuant_DCU 相对 TurboQuant 4-bit NC 的耗时平均降低 **23.10%**。[逐轮耗时与计算方法](inquant/extensions/vllm_v2/turboquant/evidence/README.md#端到端耗时变化)
+- **32K 端到端耗时**使用合成口令检索请求，输入 32,640 个 token，忽略 EOS 并固定生成 128 个 token。该结果只描述定长单请求。对每轮的两组耗时中位数计算相对变化，先对四轮、再对六款模型等权平均。InQuant_DCU 相对 TurboQuant 4-bit NC 的耗时平均降低 **23.10%**。[逐轮耗时与计算方法](inquant/extensions/vllm_v2/turboquant/evidence/README.md#端到端耗时变化)
 - 在同一组四轮测试中，InQuant_DCU 相对 **BF16** 的耗时平均降低 **0.34%**。在另行固定参数的[两轮 BF16 测试](inquant/extensions/vllm_v2/evidence/EVIDENCE.md#与-bf16-的两轮计时)中，各模型每轮的耗时增加 3.60% 至 9.12%。两组测试的参数和输入安排见[实验设置](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md#32k-端到端耗时)。
 
 ## 复现评测与复算数据
 
 [实验设置与指标说明](inquant/extensions/vllm_v2/DCU_DELIVERY_SUMMARY.md)列出各项测试的输入、对照方法及统计范围。
 
-- **精度评测**使用固定的题目和分词器。生成基准测试输入前请安装 `inquant[benchmarks]`。先[生成 RULER 输入](inquant/scripts/prepare_benchmarks.py)，再[准备评测数据](inquant/extensions/vllm_v2/scripts/prepare_quality.py)。分别对 BF16 和 InQuant_DCU [执行评测](inquant/extensions/vllm_v2/scripts/run_quality.py)后，将结果[按题号配对](inquant/extensions/vllm_v2/scripts/compare_quality.py)。配对时需要用同一分词器从输出 token 还原答案。若模型目录已移动，请给 `compare_quality.py` 传入 `--model` 指定新路径。MATH-500 使用 `math-verify==0.8.0` 判分。
-- **SnapKV 空间测试**需要安装 `inquant[hf,press]`。在海光环境中运行 [run_eval.py](inquant/scripts/run_eval.py)，设置 `--compression-ratio 0.5`，用相同的 32K 请求比较有效 KV 占用。
+- **精度评测**按[题集准备、海光生成和配对判分](inquant/extensions/vllm_v2/QUALITY.md)复测 BF16 与 InQuant_DCU。GSM8K 与 MATH-500 使用指定的原始 JSONL，RULER 使用固定任务和种子。四种方法均可从仓库中的逐题结果复算精度。
+- **SnapKV 空间测试**按[同题输入、定长生成与逐层核对](inquant/SNAPKV.md)复现。两道题各输入 32,640 个 token，固定生成 128 个 token。
 - **LongBench** 的[逐题结果](inquant/extensions/vllm_v2/evidence/EVIDENCE.md#longbench)涵盖 Qwen3-8B、Qwen3-14B 和 Qwen3-32B，每款模型各测 16 道 Qasper 和 16 道 MuSiQue 题目。[run_longqa.py](inquant/extensions/vllm_v2/scripts/run_longqa.py) 的 `prepare` 和 `summary` 用于独立的 NarrativeQA 与 Qasper 测试。
 
 以下命令仅需 Python 3.10 或更高版本的标准库，依次复算 [BF16 配对测试与 SnapKV 节省比例](inquant/extensions/vllm_v2/evidence/EVIDENCE.md)、[四种方法的逐题得分汇总](inquant/extensions/vllm_v2/turboquant/evidence/README.md#六款模型精度对比)和[四轮端到端耗时](inquant/extensions/vllm_v2/turboquant/evidence/README.md#复算端到端耗时)。
 
 ```bash
-python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py
+python -B inquant/extensions/vllm_v2/scripts/recompute_delivery.py --check
 python -B inquant/extensions/vllm_v2/turboquant/evidence/verify_quality.py --check-tables
 python -B inquant/extensions/vllm_v2/turboquant/evidence/verify.py --details
 ```

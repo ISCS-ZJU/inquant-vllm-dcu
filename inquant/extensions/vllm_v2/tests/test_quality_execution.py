@@ -487,6 +487,41 @@ def test_whole_math_requires_all_verified_cases():
         assert scores["diagnostic_partial"] == (n == 1)
 
 
+@pytest.mark.parametrize("change", [None, "vocab", "template", "order", "ids", "eos", "config", "map", "hash"])
+def test_ruler_transformers_special_token_compatibility(tmp_path, change):
+    from prepare_quality import matches_ruler_tokenizer, tokenizer_fingerprint
+
+    extra = ["start", "end", "vision"]
+    config = {"additional_special_tokens": extra}
+    vocab = {"end": 4, "pad": 7, "start": 3, "vision": 6, "word": 2}
+    special = {"eos_token": "end", "pad_token": "pad"}
+    tokenizer = SimpleNamespace(get_vocab=lambda: vocab, chat_template="template",
+                                special_tokens_map={**special, **config},
+                                all_special_tokens=["end", "pad", "start", "vision"],
+                                all_special_ids=[4, 7, 3, 6])
+    expected = tokenizer_fingerprint(tokenizer)
+    assert matches_ruler_tokenizer(tokenizer, tmp_path, expected)
+    tokenizer.special_tokens_map = special
+    if change == "vocab":
+        vocab["word"] = 12
+    elif change == "template":
+        tokenizer.chat_template = "other"
+    elif change == "order":
+        tokenizer.all_special_tokens.reverse()
+    elif change == "ids":
+        tokenizer.all_special_ids[-1] = 5
+    elif change == "eos":
+        special["eos_token"] = "start"
+    elif change == "config":
+        config["additional_special_tokens"] = ["start", "vision"]
+    elif change == "map":
+        special["additional_special_tokens"] = ["wrong"]
+    elif change == "hash":
+        expected = "0" * 64
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert matches_ruler_tokenizer(tokenizer, tmp_path, expected) is (change is None)
+
+
 def ruler_cases(count=1):
     from prepare_quality import RULER_REVISION, ruler_inventory
 
