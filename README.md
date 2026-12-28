@@ -9,51 +9,37 @@ InQuant_DCU 通过海光插件接入 vLLM Model Runner V2，在海光 BW gfx936 
 
 英伟达 GPU 的实现和实验结果见 [ISCS-ZJU/InQuant](https://github.com/ISCS-ZJU/InQuant)。
 
-## 安装和检查
+## 快速开始
 
-在海光 DCU 上运行时，请先安装驱动、DTK、配套的 PyTorch 与 Triton、OpenDAS vLLM 和海光插件。安装命令使用 `--no-deps`，保留海光环境中的软件包。实测环境为 Ubuntu 22.04.5 LTS、Python 3.12.12、DTK 26.10、OpenDAS vLLM 0.28.1、Transformers 5.23.0 和 tokenizers 0.23.3。驱动及计算框架的完整版本号见[运行环境](inquant/extensions/vllm_v2/runtime-lock.json)。以下命令均在仓库根目录执行。
+单卡试跑需要一张海光 BW（gfx936）和 [Qwen2.5-7B-Instruct 权重](inquant/MODELS.md)。只想[复算公开结果](#复现评测与复算数据)时，用 Python 3.10 或更高版本即可。
 
-**请将推理与评测依赖分开安装。** DCU 推理环境只装下面两个本地包。CPU 测试、题目准备和判分另建虚拟环境。SnapKV 使用独立的 Transformers 环境。请勿在 vLLM 环境中安装这些额外依赖，它们会要求 Transformers 4.53.3。[环境和精度复现步骤](inquant/extensions/vllm_v2/QUALITY.md)
+**安装插件**
+
+在配好驱动、DTK、PyTorch、Triton、OpenDAS vLLM 和海光插件的环境中，从仓库根目录执行以下命令。实测使用 [DTK 26.10 和 OpenDAS vLLM 0.28.1](inquant/extensions/vllm_v2/runtime-lock.json)。
 
 ```bash
 python -m pip install --no-deps -e inquant -e inquant/extensions/vllm_v2
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_PLUGINS=hcu,hcu_model,hcu_ops,inquant_v2
-checks=inquant/extensions/vllm_v2/scripts
-python "$checks/check_allocator.py" --output outputs/dcu/allocator.json
-python "$checks/check_operators.py" --output outputs/dcu/operators.json
-python "$checks/check_value_packing.py" --output outputs/dcu/value-packing.json
 ```
 
-这些命令检查海光 Worker 的缓存页分配与回收、Triton 写页、融合解码和 V 量化。多卡部署还可运行[双卡和四卡张量并行检查](inquant/extensions/vllm_v2/scripts/check_tensor_parallel.py)或[组合检查](inquant/extensions/vllm_v2/scripts/run_dcu_audit.py)。
+`--no-deps` 保留海光环境中的依赖。[精度准备与判分](inquant/extensions/vllm_v2/QUALITY.md)、[SnapKV](inquant/SNAPKV.md) 和 CPU 测试请使用独立环境。
 
-组合检查的 `smoke` 阶段要求 BF16 和参考解码各自产生与日志摘要、模型和启动参数一致的结果。验收海光算子时，请运行 `python "$checks/run_dcu_audit.py" --phase operators --output outputs/dcu`。该命令按本次选择的页大小、解码分块和输入用例核对报告，同时检查海光运行环境、数值容差和错误记录。缺项、重复项、未知项或必测项失败都会导致检查失败。若同时设置 `HIP_VISIBLE_DEVICES` 和 `CUDA_VISIBLE_DEVICES`，请保证两者的设备列表及顺序一致。
+**单卡试跑（可选）**
 
-排查页表问题时，可设置 `INQUANT_V2_AUDIT_PAGES=1`，检查活动页是否重复、越界或改变已封存页的映射。该检查会触发设备同步，正式计时请关闭。组合检查的 `benchmark` 阶段按 Qwen2.5-7B-Instruct 单卡配置，每卡 KV 池为 3 GiB。其他模型请按下文设置各自的 KV 池预算。张量并行检查每卡预留 512 MiB，两个 32B 模型用双卡检查 BF16 时，请指定 `--prompt-lengths 3967`，以容纳额外生成的 32 个 token。复测表中 32K 结果请使用下方相应的命令。
-
-口令测试保留定长输出，判答只取首个结束符之前的文本，去除首尾空白后须与口令完全相同。若没有结束符，则检查整段输出。预热、计时或性能分析请求答错时，脚本保留 JSON 并以非零状态退出。
-
-组合检查先比较 BF16、reference 和 InQuant_DCU 三组，再单独运行 uniform 消融。每组使用 255、4,095 和 32,703 三种输入长度，各测两个口令，每次生成 32 个 token。脚本逐组核对启动参数、输出路径、模型、构建和实际请求。三组正式对照共 18 次请求，uniform 的 6 次另计。默认情况下 uniform 答错也会导致失败。仅作诊断时可给 `run_dcu_audit.py` 加 `--uniform-diagnostic`，单跑 uniform 或 uniform-fused 可给 `run_validation.py` 加 `--diagnostic-only`。诊断结果不参与正式比较。
-
-给 `check_operators.py` 加 `--check-cancellation` 可额外检查 64 token 页尚未封存时的两组 BF16 抵消输入。报告列出 CPU FP32、设备原生 SDPA 和融合解码的结果。融合输出仍按原有 FP32 对照容差验收，超限时脚本返回非零状态。
-
-离线引擎默认最多等待 60 秒让工作进程退出，显式传入的超时值优先。这个上限仅用于进程清理，保持原有的请求排空策略。关闭调用成功返回后，析构函数再次调用关闭方法不会重复释放资源。组合检查和 TurboQuant 32K 启动脚本还会在子进程退出后核对完整日志。缺少关闭起止标记或 `MPClient: complete`、出现强制终止或 `AsyncLLM` 析构异常时，即使子进程返回 0 也会判定失败。
-
-单独运行时，请等生成进程正常退出，再运行 `compare_validation.py`。每个 JSON 文件都要有同目录、同名的 `.log` 文件，包含标准输出和标准错误。比较脚本核对退出标记和 JSON 文件的 SHA-256，再用本地分词器重建输入，检查每个输出 token ID 是否有对应词条，并按上述口令规则重新判答。若模型目录已移动，可传入 `--model` 指定同一检查点的新路径。
-
-预热前，Worker 按设备检查每组缓存中各层实际访问的字节。即使两个存储切片的起点不同，只要读写范围重叠，检查就会失败。交错排列且互不覆盖的页面可以共用存储，重叠的存储范围只计量一次。报告记录层归属和相对偏移，不包含设备地址。输出表格前，比较脚本复核各层的偏移、步长和每块存储的分配大小，再按模型配置、各卡的缓存布局和实际写入长度逐条复算有效 KV 占用与活动页容量。最后一个生成的 token 尚未写入缓存，因此写入长度为输入和输出 token 数之和减 1。脚本还会核对各卡的解码模式与工作区。比较 32K TurboQuant 结果时，需保留日志中的预热启动记录，用于核对量化位宽、内核参数和各层缓存布局。多卡结果还要通过设备分配和通信归约检查。任一项不符时，脚本以非零状态退出，不输出比较表。
-
-使用压缩缓存时，脚本会核对每卡每层的预填充和解码调用增量。每条请求应有一次预填充，生成的首个 token 来自预填充，其余每个 token 各需一次解码。计数包含预热、正式计时和单独采样的请求，耗时统计仅使用正式计时请求。各压缩层的 KV 峰值须覆盖最长请求，且不超过扣除零号页后的容量。比较脚本逐条核对具有多个时间点的请求。如果两条请求的整条时间戳序列完全相同，脚本会列出对应的来源和请求编号并停止汇总。
-
-CPU 回归测试覆盖参考计算、参数和数据校验。无加速卡时，依赖设备的用例会跳过。Linux CI 另用 `inquant[triton-check]` 离线编译 Triton 内核并通过 CPU 解释器测试归约。海光内核的编译和执行仍需在配套环境中验证。
+将 `model` 指向本地权重目录。脚本自动生成口令检索题，预热一次，再测试一次。
 
 ```bash
-python3.12 -m venv .venv-test
-.venv-test/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
-.venv-test/bin/python -m pip install -e "inquant[test]" -e inquant/extensions/vllm_v2
-.venv-test/bin/python -m pip check
-.venv-test/bin/python -m pytest inquant/tests inquant/extensions/vllm_v2/tests inquant/extensions/vllm_v2/turboquant/test_protocol.py -q
+model=models/Qwen2.5-7B-Instruct
+python inquant/extensions/vllm_v2/scripts/run_validation.py \
+  --model "$model" --mode InQuant_DCU --prompt-lengths 255 --repetitions 1 \
+  --borrow-pairs adaptive --donor triton --adaptive-k-writer triton --value-backend triton \
+  --kv-cache-memory-bytes 3221225472 --output outputs/dcu/quickstart.json
 ```
+
+在 `outputs/dcu/quickstart.json` 中，`requests[0].correct` 为 `true` 表示口令命中。可用 `--prompt-lengths` 和 `--decode-tokens` 调整输入和输出长度。
+
+[32K 配对测试](#运行-32k-配对测试) · [TurboQuant 四路对照](inquant/extensions/vllm_v2/turboquant/README.md#在海光-dcu-上运行) · [专项检查与回归测试](inquant/extensions/vllm_v2/CHECKS.md)
 
 ## 运行 32K 配对测试
 

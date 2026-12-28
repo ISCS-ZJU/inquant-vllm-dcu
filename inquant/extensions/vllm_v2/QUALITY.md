@@ -16,7 +16,7 @@ checks="$ext/scripts"
 mkdir -p "$work"
 ```
 
-- **CPU 准备与判分**使用 Python 3.12、Transformers 4.53.3 和 math-verify 0.8.0。下面的虚拟环境也可运行[单元测试](../../../README.md#安装和检查)。
+- **CPU 准备与判分**使用 Python 3.12、Transformers 4.53.3 和 math-verify 0.8.0。下面的虚拟环境也可运行[单元测试](CHECKS.md#cpu-回归测试)。
 - **DCU 生成**使用[实测运行栈](runtime-lock.json)及镜像中的 Transformers 5.23.0 和 tokenizers 0.23.3。保留海光配套的 torch、Triton、vLLM 和 vLLM HCU 插件。只安装两个本地包，不安装 `test`、`quality`、`benchmarks`、`hf` 或 `press`。
 - **[SnapKV](../../SNAPKV.md)** 使用独立的海光 PyTorch 环境，安装 `inquant[hf,press]`。该环境只做空间对比。
 

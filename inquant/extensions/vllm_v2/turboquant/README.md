@@ -13,7 +13,7 @@ python inquant/extensions/vllm_v2/turboquant/run_32k.py --model Qwen2.5-72B-Inst
 
 ## 在海光 DCU 上运行
 
-按[安装说明](../../../../README.md#安装和检查)准备海光环境和本项目，确保已安装 Transformers。运行前为进程指定可独占使用的卡组。逻辑卡号从 0 开始，单机张量并行（TP）通信使用回环接口。子进程设置 `OMP_NUM_THREADS=2`，沿用当前环境的可见设备和驱动库路径。
+按[快速开始](../../../../README.md#快速开始)准备海光环境和本项目，确保已安装 Transformers。运行前为进程指定可独占使用的卡组。逻辑卡号从 0 开始，单机张量并行（TP）通信使用回环接口。子进程设置 `OMP_NUM_THREADS=2`，沿用当前环境的可见设备和驱动库路径。
 
 请将 `--weights` 指向本地模型目录，目录中的文件应与相应模型的 [SHA-256 清单](checksums/) 一致。运行前，[verify_runtime.py](verify_runtime.py) 会核对环境、模型文件、相关模块和后端。校验与模型加载时间不计入端到端耗时。若默认临时目录不允许加载共享库，可将 `TMPDIR` 指向允许加载的目录。
 
