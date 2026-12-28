@@ -31,8 +31,7 @@ def parse(monkeypatch, args):
     ("OVERVIEW", "37.33%", "73.33%"),
     ("OVERVIEW", "BF16 / InQuant_DCU /", "InQuant_DCU / BF16 /"),
     ("OVERVIEW", "BF16 / SnapKV /", "SnapKV / BF16 /"),
-    ("OVERVIEW", "相对 **BF16** 的耗时平均降低", "相对 **BF16** 的耗时平均增加"),
-    ("OVERVIEW", "3.60% 至 9.12%", "3.60% 至 9.21%"),
+    ("OVERVIEW", "**23.10%**", "**0.34%**"),
     ("SUMMARY", "383 / 384", "383 / 348"),
     ("SUMMARY", "96.60% / 94.92%", "96.60% / 49.92%"),
     ("SUMMARY", "10 / 10", "10 / 1"),
@@ -43,6 +42,8 @@ def parse(monkeypatch, args):
     ("DETAIL", "−24.64%", "−2.46%"),
     ("DETAIL", "**−24.49%**", "**−24.94%**"),
     ("DETAIL", "**0.34%**", "**3.40%**"),
+    ("DETAIL", "相对 BF16 的耗时平均降低", "相对 BF16 的耗时平均增加"),
+    ("DETAIL", "3.60% 至 9.12%", "3.60% 至 9.21%"),
     ("DETAIL", "单位为 MiB", "单位为 GiB"),
     ("DETAIL", "两组口令均未参与本次选参", "第二组口令参与了本次选参"),
     ("DETAIL", "87264、31957", "15483、62049"),
@@ -69,18 +70,18 @@ def test_release_tables_reject_changed_cells_and_notes(tmp_path, monkeypatch, do
         verify_quality.check_tables(*verify_quality.compute())
 
 
-@pytest.mark.parametrize("document,other", [("OVERVIEW", "**0.34%**"), ("DETAIL", "**24.49%**")])
-def test_release_means_must_match_their_own_baseline(tmp_path, monkeypatch, document, other):
+@pytest.mark.parametrize("other", ["**0.34%**", "**24.49%**"])
+def test_release_means_must_match_their_own_baseline(tmp_path, monkeypatch, other):
     monkeypatch.syspath_prepend(str(ROOT / "evidence"))
     import verify_quality
 
-    text = getattr(verify_quality, document).read_text(encoding="utf-8")
+    text = verify_quality.DETAIL.read_text(encoding="utf-8")
     tq4 = "**23.10%**"
     assert text.count(tq4) == text.count(other) == 1
     swapped = text.replace(tq4, "PLACEHOLDER").replace(other, tq4).replace("PLACEHOLDER", other)
     copy = tmp_path / "swapped.md"
     copy.write_text(swapped, encoding="utf-8")
-    monkeypatch.setattr(verify_quality, document, copy)
+    monkeypatch.setattr(verify_quality, "DETAIL", copy)
     with pytest.raises(ValueError, match="swapped.md"):
         verify_quality.check_tables(*verify_quality.compute())
 

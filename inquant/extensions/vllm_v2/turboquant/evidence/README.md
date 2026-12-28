@@ -83,6 +83,8 @@ python -B inquant/extensions/vllm_v2/turboquant/evidence/verify_quality.py --che
 
 按同一公式对四轮中的 BF16 计时记录复算，InQuant_DCU 相对 BF16 的耗时平均降低 **0.34%**。可用下方 `--details` 命令查看各模型的结果。
 
+在另一组[固定参数的两轮测试](../../evidence/EVIDENCE.md#与-bf16-的两轮计时)中，各模型每轮的 InQuant_DCU 耗时相对 BF16 增加 3.60% 至 9.12%。
+
 ## 计时与参数
 
 表中数据对应[实测源码与参数清单](https://github.com/ISCS-ZJU/inquant-vllm-dcu/blob/39f7c10607bbcd33ef54b2aa860d52cb7508a722/inquant/extensions/vllm_v2/turboquant/runtime.json)。实测时由计时脚本加载融合算子，现已将这些算子纳入安装包，并补充边界检查。仓库保留实测数值，尚未在海光 DCU 上重新计时。

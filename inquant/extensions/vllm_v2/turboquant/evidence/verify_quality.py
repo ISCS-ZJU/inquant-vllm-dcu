@@ -179,8 +179,7 @@ def check_comparisons(means, fixed_range, seconds, active):
     check_notes(OVERVIEW, "## 实验结果",
                 "精度三列按 BF16 / InQuant_DCU / TurboQuant 4-bit NC 排列",
                 "InQuant_DCU 相对 BF16 / SnapKV / TurboQuant 4-bit NC 的节省比例", faster,
-                f"InQuant_DCU 相对 TurboQuant 4-bit NC 的耗时平均降低 {reductions[T4]}", bf16,
-                f"各模型每轮的耗时增加 {low:.2f}% 至 {high:.2f}%")
+                f"InQuant_DCU 相对 TurboQuant 4-bit NC 的耗时平均降低 {reductions[T4]}")
     check_notes(DETAIL, "# TurboQuant 精度、KV 占用与端到端耗时对比",
                 f"InQuant_DCU 的 32K 单请求端到端耗时相对 TurboQuant 4-bit NC（TQ4）平均降低 {reductions[T4]}，"
                 f"相对 TurboQuant 3-bit NC（TQ3）平均降低 {reductions[T3]}")
@@ -197,6 +196,7 @@ def check_comparisons(means, fixed_range, seconds, active):
                 f"相对 TQ4，InQuant_DCU 节省 {-change(iq, tq4):.2f}%")
     iq, tq4, tq3 = (seconds[model, "h1", key] for key in (IQ, T4, T3))
     check_notes(DETAIL, "## 端到端耗时变化", faster, bf16,
+                f"各模型每轮的 InQuant_DCU 耗时相对 BF16 增加 {low:.2f}% 至 {high:.2f}%",
                 f"Qwen2.5-7B 的 h1 为例，InQuant_DCU 的中位耗时为 {iq:.6f} 秒，"
                 f"TQ4 为 {tq4:.6f} 秒，TQ3 为 {tq3:.6f} 秒",
                 f"InQuant_DCU 相对 TQ4 和 TQ3 的耗时变化分别为 {signed(change(iq, tq4))} 和 {signed(change(iq, tq3))}")

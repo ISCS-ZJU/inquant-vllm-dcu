@@ -63,8 +63,6 @@ python inquant/extensions/vllm_v2/scripts/run_validation.py \
 
 端到端耗时测试在32K定长单请求负载下进行。计时使用合成口令检索请求，每次输入 32,640 个 token，忽略 EOS 并固定生成 128 个 token。每轮先用两种方法的耗时中位数计算相对变化，再对四轮、六款模型依次等权平均。InQuant_DCU 相对 TurboQuant 4-bit NC 的耗时平均降低 **23.10%**。
 
-在同一组四轮测试中，InQuant_DCU 相对 **BF16** 的耗时平均降低 **0.34%**。在另行固定参数的[两轮 BF16 测试](inquant/extensions/vllm_v2/evidence/EVIDENCE.md#与-bf16-的两轮计时)中，各模型每轮的耗时增加 3.60% 至 9.12%。
-
 **精度与空间**
 
 - GSM8K 共 1,319 题，MATH-500 共 500 题，报告正确率。32K RULER 只测多键检索和变量追踪，每项 500 题。每题按命中参考答案的比例计分，两项任务等权。
